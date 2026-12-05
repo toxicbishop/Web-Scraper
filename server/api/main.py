@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import jwt
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -26,15 +26,40 @@ ALGORITHM = "HS256"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(title="Portfolio Scraper API", version="1.0.0")
+app = FastAPI(
+    title="Portfolio Scraper API",
+    version="1.0.0",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+allowed_origins = list(
+    {
+        origin
+        for origin in [
+            FRONTEND_ORIGIN,
+            "http://localhost:3000",
+            f"https://{os.getenv('VERCEL_URL')}" if os.getenv("VERCEL_URL") else None,
+            (
+                f"https://{os.getenv('VERCEL_PROJECT_PRODUCTION_URL')}"
+                if os.getenv("VERCEL_PROJECT_PRODUCTION_URL")
+                else None
+            ),
+        ]
+        if origin
+    }
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[FRONTEND_ORIGIN, "http://localhost:3000"],
+    allow_origins=allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+router = APIRouter()
 
 
 @app.on_event("startup")
@@ -47,7 +72,7 @@ class TokenRequest(BaseModel):
     password: str
 
 
-@app.post("/token")
+@router.post("/token")
 def get_token(body: TokenRequest):
     if body.username != "admin" or body.password != "admin":
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -78,7 +103,7 @@ class ScrapeRequest(BaseModel):
     max_items: int = 10
 
 
-@app.post("/scrape", dependencies=[Depends(require_auth)])
+@router.post("/scrape", dependencies=[Depends(require_auth)])
 @limiter.limit("10/minute")
 def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
@@ -102,7 +127,7 @@ def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(
     return {"job_id": job.id, "task_id": task.id, "status": "queued", "mode": body.mode}
 
 
-@app.get("/status/{job_id}", dependencies=[Depends(require_auth)])
+@router.get("/status/{job_id}", dependencies=[Depends(require_auth)])
 def job_status(job_id: int, db: Session = Depends(get_db)):
     job = db.query(ScrapeJob).filter_by(id=job_id).first()
     if not job:
@@ -113,7 +138,7 @@ def job_status(job_id: int, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/data", dependencies=[Depends(require_auth)])
+@router.get("/data", dependencies=[Depends(require_auth)])
 @limiter.limit("30/minute")
 def list_data(request: Request, skip: int = 0, limit: int = 20, db: Session = Depends(get_db)):
     pages = db.query(ScrapedPage).filter_by(status="done").offset(skip).limit(limit).all()
@@ -124,7 +149,7 @@ def list_data(request: Request, skip: int = 0, limit: int = 20, db: Session = De
     ]
 
 
-@app.get("/data/{page_id}", dependencies=[Depends(require_auth)])
+@router.get("/data/{page_id}", dependencies=[Depends(require_auth)])
 def get_page(page_id: int, db: Session = Depends(get_db)):
     page = db.query(ScrapedPage).filter_by(id=page_id).first()
     if not page:
@@ -152,7 +177,7 @@ class ScheduleRequest(BaseModel):
     max_items: int = 10
 
 
-@app.post("/schedules", dependencies=[Depends(require_auth)])
+@router.post("/schedules", dependencies=[Depends(require_auth)])
 def create_schedule(body: ScheduleRequest, db: Session = Depends(get_db)):
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
@@ -167,7 +192,7 @@ def create_schedule(body: ScheduleRequest, db: Session = Depends(get_db)):
     return {"id": schedule.id, "status": "scheduled"}
 
 
-@app.get("/schedules", dependencies=[Depends(require_auth)])
+@router.get("/schedules", dependencies=[Depends(require_auth)])
 def list_schedules(db: Session = Depends(get_db)):
     schedules = db.query(ScheduledScrape).all()
     return [
@@ -180,7 +205,7 @@ def list_schedules(db: Session = Depends(get_db)):
     ]
 
 
-@app.patch("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
+@router.patch("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
 def toggle_schedule(schedule_id: int, enabled: bool, db: Session = Depends(get_db)):
     schedule = db.query(ScheduledScrape).filter_by(id=schedule_id).first()
     if not schedule:
@@ -197,7 +222,7 @@ def toggle_schedule(schedule_id: int, enabled: bool, db: Session = Depends(get_d
     return {"id": schedule_id, "enabled": enabled}
 
 
-@app.delete("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
+@router.delete("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
 def delete_schedule(schedule_id: int, db: Session = Depends(get_db)):
     schedule = db.query(ScheduledScrape).filter_by(id=schedule_id).first()
     if not schedule:
@@ -211,7 +236,7 @@ def delete_schedule(schedule_id: int, db: Session = Depends(get_db)):
 
 # ── Export ────────────────────────────────────────────────────────────────────
 
-@app.get("/export", dependencies=[Depends(require_auth)])
+@router.get("/export", dependencies=[Depends(require_auth)])
 def export_csv():
     buffer = pages_to_csv()
     filename = f"scraped_pages_{datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')}.csv"
@@ -227,7 +252,7 @@ class S3ExportRequest(BaseModel):
     key_prefix: str = "scraper-exports"
 
 
-@app.post("/export/s3", dependencies=[Depends(require_auth)])
+@router.post("/export/s3", dependencies=[Depends(require_auth)])
 def export_to_s3(body: S3ExportRequest):
     try:
         result = upload_csv_to_s3(bucket=body.bucket, key_prefix=body.key_prefix)
@@ -236,6 +261,9 @@ def export_to_s3(body: S3ExportRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.get("/health")
+@router.get("/health")
 def health():
     return {"status": "ok"}
+
+
+app.include_router(router, prefix="/api")

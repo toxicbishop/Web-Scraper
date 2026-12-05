@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -13,3 +13,5 @@ RUN playwright install chromium --with-deps
 COPY . .
 
 ENV PYTHONPATH=/app
+
+CMD ["sh", "-c", "python -m uvicorn api.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
