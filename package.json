@@ -27,5 +27,10 @@
     "eslint-config-next": "16.4.6",
     "tailwindcss": "^4.3.5",
     "typescript": "^6"
+  },
+  "pnpm": {
+    "overrides": {
+      "minimatch": "^11.0.8"
+    }
   }
 }
