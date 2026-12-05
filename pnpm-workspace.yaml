@@ -1,6 +1,3 @@
-allowBuilds:
-  sharp: false
-  unrs-resolver: false
 overrides:
   postcss: ">=8.5.10"
   sharp: ">=0.35.5"
@@ -8,3 +5,5 @@ overrides:
   js-yaml: ">=5.2.3"
   shell-quote: ">=1.11.0"
   follow-redirects: ">=1.16.1"
+  minimatch: ">=11.0.8"
+  zod: ">=4.6.6"
