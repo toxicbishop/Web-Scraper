@@ -4,6 +4,21 @@ import { login } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import { useRouter } from "next/navigation";
 
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "object" && err !== null) {
+    const maybeAxios = err as {
+      response?: { data?: { detail?: unknown } };
+      message?: unknown;
+    };
+    const detail = maybeAxios.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
+      return maybeAxios.message;
+    }
+  }
+  return fallback;
+}
+
 export default function AuthPage() {
   const { token, setToken } = useAuthStore();
   const router = useRouter();
@@ -18,8 +33,8 @@ export default function AuthPage() {
     try {
       setToken(await login(username, password));
       router.push("/dashboard");
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || "Login failed.");
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, "Login failed."));
     } finally {
       setBusy(false);
     }

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   createSchedule, listSchedules, toggleSchedule, deleteSchedule,
   downloadCsv, exportToS3, Schedule, ScrapeMode,
@@ -8,6 +8,21 @@ import { useAuthStore } from "@/lib/store";
 import Link from "next/link";
 
 const modes: ScrapeMode[] = ["static", "playwright", "scroll", "click_through"];
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "object" && err !== null) {
+    const maybeAxios = err as {
+      response?: { data?: { detail?: unknown } };
+      message?: unknown;
+    };
+    const detail = maybeAxios.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
+      return maybeAxios.message;
+    }
+  }
+  return fallback;
+}
 
 export default function SchedulesPage() {
   const { token } = useAuthStore();
@@ -26,14 +41,24 @@ export default function SchedulesPage() {
   const [exporting, setExporting] = useState(false);
   const [exportMsg, setExportMsg] = useState("");
 
-  async function load() {
+  const load = useCallback(async () => {
     setLoading(true);
     try { setSchedules(await listSchedules()); }
     catch { /* ignore */ }
     finally { setLoading(false); }
-  }
+  }, []);
 
-  useEffect(() => { if (token) load(); }, [token]);
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      await load();
+    });
+    return () => {
+      active = false;
+    };
+  }, [token, load]);
 
   async function handleCreate() {
     if (!url.trim()) return;
@@ -50,8 +75,8 @@ export default function SchedulesPage() {
       });
       setUrl("");
       await load();
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || "Failed to create schedule.");
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, "Failed to create schedule."));
     } finally {
       setCreating(false);
     }
@@ -86,8 +111,8 @@ export default function SchedulesPage() {
     try {
       const res = await exportToS3();
       setExportMsg(`Uploaded → ${res.key}`);
-    } catch (e: any) {
-      setExportMsg(e?.response?.data?.detail || "S3 export failed — check bucket/credentials.");
+    } catch (e: unknown) {
+      setExportMsg(getErrorMessage(e, "S3 export failed — check bucket/credentials."));
     } finally {
       setExporting(false);
     }
@@ -239,7 +264,7 @@ export default function SchedulesPage() {
         {schedules.map((s) => (
           <div key={s.id} className="border rounded-md px-4 py-3 flex items-center gap-3" style={{ borderColor: "var(--border)", background: "var(--panel)" }}>
             <span
-              className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+              className="w-1.5 h-1.5 rounded-full shrink-0"
               style={{ background: s.enabled ? "var(--success)" : "var(--text-muted)" }}
             />
             <div className="flex-1 min-w-0">
@@ -251,14 +276,14 @@ export default function SchedulesPage() {
             </div>
             <button
               onClick={() => handleToggle(s)}
-              className="mono text-[11px] px-2 py-1 rounded-md flex-shrink-0"
+              className="mono text-[11px] px-2 py-1 rounded-md shrink-0"
               style={{ border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
             >
               {s.enabled ? "pause" : "resume"}
             </button>
             <button
               onClick={() => handleDelete(s.id)}
-              className="mono text-[11px] px-2 py-1 rounded-md flex-shrink-0"
+              className="mono text-[11px] px-2 py-1 rounded-md shrink-0"
               style={{ border: "1px solid var(--border-strong)", color: "var(--danger)" }}
             >
               delete

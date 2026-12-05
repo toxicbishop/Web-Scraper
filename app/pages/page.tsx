@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { listPages } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import PageRow from "@/components/PageRow";
@@ -10,14 +10,24 @@ export default function PagesPage() {
   const [pages, setPages] = useState<Awaited<ReturnType<typeof listPages>>>([]);
   const [loading, setLoading] = useState(false);
 
-  async function load() {
+  const load = useCallback(async () => {
     setLoading(true);
     try { setPages(await listPages(0, 100)); }
     catch { /* ignore */ }
     finally { setLoading(false); }
-  }
+  }, []);
 
-  useEffect(() => { if (token) load(); }, [token]);
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      await load();
+    });
+    return () => {
+      active = false;
+    };
+  }, [token, load]);
 
   if (!token) {
     return (
