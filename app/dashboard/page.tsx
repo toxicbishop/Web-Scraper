@@ -13,14 +13,45 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    health().then(() => setOnline(true)).catch(() => setOnline(false));
+    let active = true;
+    health()
+      .then(() => {
+        if (active) setOnline(true);
+      })
+      .catch(() => {
+        if (active) setOnline(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
     if (!token) return;
-    setLoading(true);
-    listPages(0, 5).then(setPages).catch(() => {}).finally(() => setLoading(false));
+    let active = true;
+
+    async function fetchRecentPages() {
+      await Promise.resolve();
+      if (!active) return;
+      setLoading(true);
+      try {
+        const data = await listPages(0, 5);
+        if (active) setPages(data);
+      } catch {
+        // ignore
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    void fetchRecentPages();
+    return () => {
+      active = false;
+    };
   }, [token]);
+
+  const visiblePages = token ? pages : [];
+  const isLoading = Boolean(token) && loading;
 
   return (
     <div className="p-8 max-w-4xl">
@@ -36,7 +67,7 @@ export default function Dashboard() {
 
       <div className="grid grid-cols-3 gap-3 mb-8">
         {[
-          { label: "pages scraped", value: token ? String(pages.length) : "—" },
+          { label: "pages scraped", value: token ? String(visiblePages.length) : "—" },
           { label: "api", value: online ? "online" : "offline", color: online ? "var(--success)" : "var(--danger)" },
           { label: "auth", value: token ? "authenticated" : "signed out", color: token ? "var(--success)" : "var(--text-muted)" },
         ].map((m) => (
@@ -66,18 +97,18 @@ export default function Dashboard() {
         </div>
       )}
 
-      {token && loading && (
+      {isLoading && (
         <p className="mono text-[13px] p-6 text-center" style={{ color: "var(--text-muted)" }}>loading…</p>
       )}
 
-      {token && !loading && pages.length === 0 && (
+      {token && !isLoading && visiblePages.length === 0 && (
         <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
           No pages scraped yet. Queue one from <Link href="/scrape" className="mono" style={{ color: "var(--info)" }}>/scrape</Link>.
         </div>
       )}
 
       <div className="flex flex-col gap-2">
-        {pages.map((p) => <PageRow key={p.id} {...p} />)}
+        {visiblePages.map((p) => <PageRow key={p.id} {...p} />)}
       </div>
     </div>
   );

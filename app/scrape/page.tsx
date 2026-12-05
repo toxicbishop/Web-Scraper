@@ -12,6 +12,21 @@ const modes: { value: ScrapeMode; label: string; hint: string }[] = [
   { value: "click_through", label: "click_through", hint: "opens each list item for detail data" },
 ];
 
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "object" && err !== null) {
+    const maybeAxios = err as {
+      response?: { data?: { detail?: unknown } };
+      message?: unknown;
+    };
+    const detail = maybeAxios.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
+      return maybeAxios.message;
+    }
+  }
+  return fallback;
+}
+
 export default function ScrapePage() {
   const { token } = useAuthStore();
   const [url, setUrl] = useState("");
@@ -37,8 +52,8 @@ export default function ScrapePage() {
         item_selector: itemSelector || undefined,
       });
       setJob(await getJobStatus(res.job_id));
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || "Failed to queue scrape.");
+    } catch (e: unknown) {
+      setError(getErrorMessage(e, "Failed to queue scrape."));
     } finally {
       setBusy(false);
     }
