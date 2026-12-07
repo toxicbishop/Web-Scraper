@@ -7,7 +7,7 @@ lxml==6.2.1
 pyyaml==6.0.3
 celery==5.6.3
 celery-redbeat==2.4.2
-redis==8.1.0
+redis==8.2.0
 boto3==1.44.18
 pyopenssl==26.4.0
 playwright==1.65.1
