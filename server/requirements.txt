@@ -1,5 +1,5 @@
 requests==2.34.2
-sqlalchemy==2.1.5
+sqlalchemy==2.1.10
 pyjwt==2.15.1
 cryptography==50.0.2
 urllib3==2.8.0
