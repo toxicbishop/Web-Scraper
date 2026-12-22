@@ -23,7 +23,7 @@ services:
     environment:
       - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=changeme
+      - SECRET_KEY=${SECRET_KEY:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - AWS_REGION=${AWS_REGION:-us-east-1}
@@ -40,7 +40,7 @@ services:
     environment:
       - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=changeme
+      - SECRET_KEY=${SECRET_KEY:-}
     depends_on:
       - postgres
       - redis
@@ -55,7 +55,10 @@ services:
     environment:
       - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
       - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=changeme
+      - SECRET_KEY=${SECRET_KEY:-}
+      - AUTH_USERNAME=${AUTH_USERNAME:-}
+      - AUTH_PASSWORD_HASH=${AUTH_PASSWORD_HASH:-}
+      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
       - FRONTEND_ORIGIN=http://localhost:3000
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}

@@ -22,8 +22,8 @@ function getErrorMessage(err: unknown, fallback: string): string {
 export default function AuthPage() {
   const { token, setToken } = useAuthStore();
   const router = useRouter();
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -51,6 +51,7 @@ export default function AuthPage() {
           type="text"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
+          placeholder="username"
           className="mono w-full rounded-md px-3 py-2 text-sm mb-3 focus:outline-none"
           style={{ background: "var(--bg)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
         />
@@ -60,6 +61,7 @@ export default function AuthPage() {
           type="password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
+          placeholder="password"
           className="mono w-full rounded-md px-3 py-2 text-sm mb-4 focus:outline-none"
           style={{ background: "var(--bg)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
         />
@@ -79,7 +81,7 @@ export default function AuthPage() {
       </div>
 
       <p className="mono text-[11px] mt-4" style={{ color: "var(--text-muted)" }}>
-        demo credentials: admin / admin
+        configured via AUTH_USERNAME and AUTH_PASSWORD_HASH (or AUTH_PASSWORD) in server/.env
       </p>
     </div>
   );

@@ -116,7 +116,7 @@ All endpoints except `POST /token` and `GET /health` require `Authorization: Bea
 
 ```
 POST /token
-  body:    { "username": "admin", "password": "admin" }
+  body:    { "username": "<AUTH_USERNAME>", "password": "<password>" }
   returns: { "access_token": "..." }
 ```
 
@@ -245,6 +245,8 @@ POST /export/s3
 | `DATABASE_URL` | yes | PostgreSQL connection string |
 | `REDIS_URL` | yes | Redis connection string |
 | `SECRET_KEY` | yes | JWT signing secret |
+| `AUTH_USERNAME` | yes | API login username |
+| `AUTH_PASSWORD_HASH` | yes* | PBKDF2 password hash (`python -m api.auth`); `*` or set `AUTH_PASSWORD` |
 | `FRONTEND_ORIGIN` | no | CORS allowed origin (default: http://localhost:3000) |
 | `RATE_LIMIT_DELAY` | no | Seconds between requests (default: 1.5) |
 | `AWS_ACCESS_KEY_ID` | S3 only | AWS credentials for S3 export |

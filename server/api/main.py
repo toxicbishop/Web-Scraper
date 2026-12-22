@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from dotenv import load_dotenv
 
@@ -15,13 +15,15 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from starlette.requests import Request
 
+from api.auth import load_secret_key, verify_configured_credentials
 from models.db import init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
 from workers.tasks import scrape_url
 from scheduler.manager import upsert_beat_entry, remove_beat_entry
 from pipeline.export import pages_to_csv, upload_csv_to_s3
+from scraper.security import validate_public_http_url
 from sqlalchemy.orm import Session
 
-SECRET_KEY = os.getenv("SECRET_KEY", "changeme")
+SECRET_KEY = load_secret_key()
 ALGORITHM = "HS256"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
@@ -74,9 +76,13 @@ class TokenRequest(BaseModel):
 
 @router.post("/token")
 def get_token(body: TokenRequest):
-    if body.username != "admin" or body.password != "admin":
+    try:
+        ok = verify_configured_credentials(body.username, body.password)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if not ok:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    payload = {"sub": body.username, "exp": datetime.utcnow() + timedelta(hours=24)}
+    payload = {"sub": body.username, "exp": datetime.now(timezone.utc) + timedelta(hours=24)}
     token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
     return {"access_token": token, "token_type": "bearer"}
 
@@ -106,18 +112,23 @@ class ScrapeRequest(BaseModel):
 @router.post("/scrape", dependencies=[Depends(require_auth)])
 @limiter.limit("10/minute")
 def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
+    try:
+        target_url = validate_public_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
     if body.mode == "click_through" and not body.item_selector:
         raise HTTPException(status_code=400, detail="item_selector is required for click_through mode")
 
-    job = ScrapeJob(url=body.url, status="queued")
+    job = ScrapeJob(url=target_url, status="queued")
     db.add(job)
     db.commit()
     db.refresh(job)
 
     task = scrape_url.delay(
-        body.url, job_id=job.id, mode=body.mode, feed_selector=body.feed_selector,
+        target_url, job_id=job.id, mode=body.mode, feed_selector=body.feed_selector,
         max_scrolls=body.max_scrolls, item_selector=body.item_selector,
         detail_wait_selector=body.detail_wait_selector, max_items=body.max_items,
     )
@@ -179,10 +190,17 @@ class ScheduleRequest(BaseModel):
 
 @router.post("/schedules", dependencies=[Depends(require_auth)])
 def create_schedule(body: ScheduleRequest, db: Session = Depends(get_db)):
+    try:
+        target_url = validate_public_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
 
-    schedule = ScheduledScrape(**body.model_dump())
+    data = body.model_dump()
+    data["url"] = target_url
+    schedule = ScheduledScrape(**data)
     db.add(schedule)
     db.commit()
     db.refresh(schedule)

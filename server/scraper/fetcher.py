@@ -2,10 +2,14 @@ import hashlib
 import random
 import time
 import os
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
 
+from scraper.security import validate_public_http_url
+
 RATE_LIMIT_DELAY = float(os.getenv("RATE_LIMIT_DELAY", "1.5"))
+MAX_REDIRECTS = 5
 
 # Rotate through a small pool of real desktop UAs instead of one static string —
 # a single hardcoded UA is itself a fingerprint.
@@ -29,9 +33,37 @@ def _random_ua() -> str:
     return random.choice(USER_AGENTS)
 
 
+def _attach_ssrf_guard(page) -> None:
+    """Abort browser requests targeting non-HTTP(S) schemes or private/internal hosts."""
+    def _handle_route(route):
+        req_url = route.request.url
+        scheme = urlsplit(req_url).scheme.lower()
+        if scheme in ("data", "blob", "about"):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url, resolve_dns=True)
+        except ValueError:
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/*", _handle_route)
+
+
+def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
+    """Use navigated detail URL when changed; otherwise disambiguate modal/inline items with a fragment."""
+    candidate = (current_url or "").strip()
+    if candidate and candidate != base_url:
+        return candidate
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, f"item-{idx + 1}"))
+
+
 # ── Standard single-page fetch (Playwright, stealth-aware) ─────────────────────
 
 def fetch_page(url: str) -> dict:
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
@@ -44,27 +76,39 @@ def fetch_page(url: str) -> dict:
             },
         )
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _jitter()
             html = page.content()
+            final_url = page.url or url
         finally:
             browser.close()
 
-    return parse_html(url, html)
+    return parse_html(final_url, html)
 
 
 def fetch_page_static(url: str) -> dict:
     import requests
 
+    current_url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     headers = {"User-Agent": _random_ua()}
-    response = requests.get(url, headers=headers, timeout=15)
-    response.raise_for_status()
+    response = None
+    for _ in range(MAX_REDIRECTS + 1):
+        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False)
+        if 300 <= response.status_code < 400 and "location" in response.headers:
+            next_url = urljoin(current_url, response.headers["location"])
+            current_url = validate_public_http_url(next_url)
+            continue
+        break
+    else:
+        raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")
 
-    return parse_html(url, response.text)
+    response.raise_for_status()
+    return parse_html(current_url, response.text)
 
 
 # ── Scroll-to-load (infinite-scroll feeds) ──────────────────────────────────────
@@ -80,12 +124,14 @@ def fetch_infinite_scroll(
     stopping early once scroll height stops growing (nothing new loaded)
     or once max_scrolls is hit.
     """
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
         context = browser.new_context(user_agent=_random_ua())
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
@@ -94,22 +140,25 @@ def fetch_infinite_scroll(
             last_height = 0
             for _ in range(max_scrolls):
                 page.evaluate(
-                    f'document.querySelector("{feed_selector}")?.scrollBy(0, {scroll_pixels})'
+                    "([sel, px]) => { const el = document.querySelector(sel); if (el) el.scrollBy(0, px); }",
+                    [feed_selector, scroll_pixels],
                 )
                 _jitter(1.0, 2.0)
 
                 new_height = page.evaluate(
-                    f'document.querySelector("{feed_selector}")?.scrollHeight || 0'
+                    "(sel) => document.querySelector(sel)?.scrollHeight || 0",
+                    feed_selector,
                 )
                 if new_height == last_height:
                     break  # nothing new loaded, stop early
                 last_height = new_height
 
             html = page.content()
+            final_url = page.url or url
         finally:
             browser.close()
 
-    return parse_html(url, html)
+    return parse_html(final_url, html)
 
 
 # ── Click-through extraction (list view → detail panel) ────────────────────────
@@ -128,6 +177,7 @@ def fetch_with_click_through(
     Generic version of the pattern (site-agnostic selectors passed in by the
     caller) rather than hardcoded to one site's DOM.
     """
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
     results: list[dict] = []
 
@@ -135,24 +185,32 @@ def fetch_with_click_through(
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
         context = browser.new_context(user_agent=_random_ua())
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _jitter()
 
-            items = page.query_selector_all(item_selector)
-            for item in items[:max_items]:
+            for idx in range(max_items):
+                items = page.query_selector_all(item_selector)
+                if idx >= len(items):
+                    break
                 try:
-                    item.click()
+                    items[idx].click()
                     page.wait_for_selector(detail_wait_selector, timeout=8000)
                     _jitter(1.0, 2.5)
 
                     html = page.content()
-                    parsed = parse_html(url, html)
+                    item_url = _build_item_url(url, page.url, idx)
+                    parsed = parse_html(item_url, html)
                     if parsed:
                         results.append(parsed)
                 except Exception:
-                    continue  # skip items that fail to open/extract, keep going
+                    pass  # skip items that fail to open/extract, keep going
+
+                if page.url != url:
+                    page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                    _jitter()
         finally:
             browser.close()
 
