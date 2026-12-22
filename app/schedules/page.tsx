@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   createSchedule, listSchedules, toggleSchedule, deleteSchedule,
-  downloadCsv, exportToS3, Schedule, ScrapeMode,
+  downloadExport, exportToS3, ExportFormat, Schedule, ScrapeMode,
 } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import Link from "next/link";
@@ -92,12 +92,12 @@ export default function SchedulesPage() {
     await load();
   }
 
-  async function handleCsv() {
+  async function handleExport(format: ExportFormat, full = false) {
     setExporting(true);
     setExportMsg("");
     try {
-      await downloadCsv();
-      setExportMsg("CSV downloaded.");
+      await downloadExport(format, full);
+      setExportMsg(`${format.toUpperCase()}${full ? " (full)" : ""} downloaded.`);
     } catch {
       setExportMsg("Export failed.");
     } finally {
@@ -224,14 +224,38 @@ export default function SchedulesPage() {
             {exportMsg || "Download all scraped pages, or push to S3."}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 flex-wrap">
           <button
-            onClick={handleCsv}
+            onClick={() => handleExport("csv", false)}
             disabled={exporting}
             className="mono text-[12px] px-3 py-1.5 rounded-md disabled:opacity-40"
             style={{ border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
           >
             csv →
+          </button>
+          <button
+            onClick={() => handleExport("csv", true)}
+            disabled={exporting}
+            className="mono text-[12px] px-3 py-1.5 rounded-md disabled:opacity-40"
+            style={{ border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
+          >
+            csv (full) →
+          </button>
+          <button
+            onClick={() => handleExport("json")}
+            disabled={exporting}
+            className="mono text-[12px] px-3 py-1.5 rounded-md disabled:opacity-40"
+            style={{ border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
+          >
+            json →
+          </button>
+          <button
+            onClick={() => handleExport("md")}
+            disabled={exporting}
+            className="mono text-[12px] px-3 py-1.5 rounded-md disabled:opacity-40"
+            style={{ border: "1px solid var(--border-strong)", color: "var(--text-secondary)" }}
+          >
+            md →
           </button>
           <button
             onClick={handleS3}

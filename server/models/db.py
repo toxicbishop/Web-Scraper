@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, create_engine
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 import os
 from dotenv import load_dotenv
@@ -32,6 +32,7 @@ class ScrapedPage(Base):
     title = Column(String)
     content = Column(Text)
     content_hash = Column(String(64), index=True)
+    extracted_data = Column(Text, nullable=True)
     status = Column(String, default="pending")
     scraped_at = Column(DateTime, default=datetime.utcnow)
     last_seen_at = Column(DateTime, default=datetime.utcnow)
@@ -43,6 +44,7 @@ class ScrapeJob(Base):
     id = Column(Integer, primary_key=True, index=True)
     celery_task_id = Column(String, unique=True)
     url = Column(String, nullable=False)
+    mode = Column(String, default="static")
     status = Column(String, default="queued")
     created_at = Column(DateTime, default=datetime.utcnow)
     finished_at = Column(DateTime, nullable=True)
@@ -74,14 +76,34 @@ class ScheduledScrape(Base):
     detail_wait_selector = Column(String, default="h1")
     max_scrolls = Column(Integer, default=10)
     max_items = Column(Integer, default=10)
+    selectors_json = Column(Text, nullable=True)
 
     enabled = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_triggered_at = Column(DateTime, nullable=True)
 
 
+def _ensure_columns():
+    """Add new columns to pre-existing SQLite/Postgres tables without requiring manual migrations."""
+    migrations = [
+        ("scraped_pages", "extracted_data", "TEXT"),
+        ("scrape_jobs", "mode", "VARCHAR"),
+        ("scheduled_scrapes", "selectors_json", "TEXT"),
+    ]
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        for table, column, col_type in migrations:
+            if table not in existing_tables:
+                continue
+            cols = {c["name"] for c in inspector.get_columns(table)}
+            if column not in cols:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}"))
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    _ensure_columns()
 
 
 def get_db():

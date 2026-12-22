@@ -1,5 +1,6 @@
+import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from dotenv import load_dotenv
 
@@ -15,13 +16,16 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from starlette.requests import Request
 
+from api.auth import load_secret_key, verify_configured_credentials
 from models.db import init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
 from workers.tasks import scrape_url
 from scheduler.manager import upsert_beat_entry, remove_beat_entry
-from pipeline.export import pages_to_csv, upload_csv_to_s3
+from pipeline.export import pages_to_csv, pages_to_json, pages_to_markdown, upload_csv_to_s3
+from scraper.security import validate_public_http_url
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-SECRET_KEY = os.getenv("SECRET_KEY", "changeme")
+SECRET_KEY = load_secret_key()
 ALGORITHM = "HS256"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
@@ -74,9 +78,13 @@ class TokenRequest(BaseModel):
 
 @router.post("/token")
 def get_token(body: TokenRequest):
-    if body.username != "admin" or body.password != "admin":
+    try:
+        ok = verify_configured_credentials(body.username, body.password)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if not ok:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    payload = {"sub": body.username, "exp": datetime.utcnow() + timedelta(hours=24)}
+    payload = {"sub": body.username, "exp": datetime.now(timezone.utc) + timedelta(hours=24)}
     token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
     return {"access_token": token, "token_type": "bearer"}
 
@@ -101,25 +109,32 @@ class ScrapeRequest(BaseModel):
     item_selector: Optional[str] = None
     detail_wait_selector: str = "h1"
     max_items: int = 10
+    selectors: Optional[dict[str, str]] = None
 
 
 @router.post("/scrape", dependencies=[Depends(require_auth)])
 @limiter.limit("10/minute")
 def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
+    try:
+        target_url = validate_public_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
     if body.mode == "click_through" and not body.item_selector:
         raise HTTPException(status_code=400, detail="item_selector is required for click_through mode")
 
-    job = ScrapeJob(url=body.url, status="queued")
+    job = ScrapeJob(url=target_url, mode=body.mode, status="queued")
     db.add(job)
     db.commit()
     db.refresh(job)
 
     task = scrape_url.delay(
-        body.url, job_id=job.id, mode=body.mode, feed_selector=body.feed_selector,
+        target_url, job_id=job.id, mode=body.mode, feed_selector=body.feed_selector,
         max_scrolls=body.max_scrolls, item_selector=body.item_selector,
         detail_wait_selector=body.detail_wait_selector, max_items=body.max_items,
+        selectors=body.selectors,
     )
     job.celery_task_id = task.id
     db.commit()
@@ -133,20 +148,131 @@ def job_status(job_id: int, db: Session = Depends(get_db)):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return {
-        "job_id": job.id, "url": job.url, "status": job.status,
+        "job_id": job.id, "url": job.url, "mode": job.mode or "static", "status": job.status,
         "created_at": job.created_at, "finished_at": job.finished_at, "error": job.error,
+    }
+
+
+@router.get("/jobs", dependencies=[Depends(require_auth)])
+def list_jobs(
+    status: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+):
+    limit = max(1, min(limit, 100))
+    skip = max(0, skip)
+    query = db.query(ScrapeJob)
+    if status:
+        query = query.filter_by(status=status)
+
+    total = query.count()
+    jobs = (
+        query.order_by(ScrapeJob.created_at.desc(), ScrapeJob.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "job_id": j.id,
+                "url": j.url,
+                "mode": j.mode or "static",
+                "status": j.status,
+                "created_at": j.created_at,
+                "finished_at": j.finished_at,
+                "error": j.error,
+            }
+            for j in jobs
+        ],
+        "total": total,
+        "skip": skip,
+        "limit": limit,
+    }
+
+
+@router.get("/stats", dependencies=[Depends(require_auth)])
+def get_stats(db: Session = Depends(get_db)):
+    total_pages = db.query(func.count(ScrapedPage.id)).filter(ScrapedPage.status == "done").scalar() or 0
+    total_jobs = db.query(func.count(ScrapeJob.id)).scalar() or 0
+    status_rows = (
+        db.query(ScrapeJob.status, func.count(ScrapeJob.id))
+        .group_by(ScrapeJob.status)
+        .all()
+    )
+    jobs_by_status = {"queued": 0, "running": 0, "done": 0, "failed": 0}
+    for st, cnt in status_rows:
+        if st in jobs_by_status:
+            jobs_by_status[st] = cnt
+
+    total_schedules = db.query(func.count(ScheduledScrape.id)).scalar() or 0
+    active_schedules = (
+        db.query(func.count(ScheduledScrape.id))
+        .filter(ScheduledScrape.enabled.is_(True))
+        .scalar()
+        or 0
+    )
+    return {
+        "total_pages": total_pages,
+        "total_jobs": total_jobs,
+        "jobs_by_status": jobs_by_status,
+        "active_schedules": active_schedules,
+        "total_schedules": total_schedules,
     }
 
 
 @router.get("/data", dependencies=[Depends(require_auth)])
 @limiter.limit("30/minute")
-def list_data(request: Request, skip: int = 0, limit: int = 20, db: Session = Depends(get_db)):
-    pages = db.query(ScrapedPage).filter_by(status="done").offset(skip).limit(limit).all()
-    return [
-        {"id": p.id, "url": p.url, "title": p.title, "scraped_at": p.scraped_at,
-         "content_preview": p.content[:300] if p.content else ""}
-        for p in pages
-    ]
+def list_data(
+    request: Request,
+    q: Optional[str] = None,
+    domain: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+):
+    limit = max(1, min(limit, 100))
+    skip = max(0, skip)
+    query = db.query(ScrapedPage).filter(ScrapedPage.status == "done")
+
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                ScrapedPage.title.ilike(term),
+                ScrapedPage.url.ilike(term),
+                ScrapedPage.content.ilike(term),
+            )
+        )
+
+    if domain and domain.strip():
+        dom = domain.strip().lower()
+        query = query.filter(ScrapedPage.url.ilike(f"%{dom}%"))
+
+    total = query.count()
+    pages = (
+        query.order_by(ScrapedPage.scraped_at.desc(), ScrapedPage.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": p.id,
+                "url": p.url,
+                "title": p.title,
+                "scraped_at": p.scraped_at,
+                "content_preview": p.content[:300] if p.content else "",
+                "has_extracted_data": bool(p.extracted_data),
+            }
+            for p in pages
+        ],
+        "total": total,
+        "skip": skip,
+        "limit": limit,
+    }
 
 
 @router.get("/data/{page_id}", dependencies=[Depends(require_auth)])
@@ -154,10 +280,27 @@ def get_page(page_id: int, db: Session = Depends(get_db)):
     page = db.query(ScrapedPage).filter_by(id=page_id).first()
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
+    extracted_data = None
+    if page.extracted_data:
+        try:
+            extracted_data = json.loads(page.extracted_data)
+        except ValueError:
+            extracted_data = None
     return {
         "id": page.id, "url": page.url, "title": page.title, "content": page.content,
-        "content_hash": page.content_hash, "scraped_at": page.scraped_at, "last_seen_at": page.last_seen_at,
+        "content_hash": page.content_hash, "extracted_data": extracted_data,
+        "scraped_at": page.scraped_at, "last_seen_at": page.last_seen_at,
     }
+
+
+@router.delete("/data/{page_id}", dependencies=[Depends(require_auth)])
+def delete_page(page_id: int, db: Session = Depends(get_db)):
+    page = db.query(ScrapedPage).filter_by(id=page_id).first()
+    if not page:
+        raise HTTPException(status_code=404, detail="Page not found")
+    db.delete(page)
+    db.commit()
+    return {"id": page_id, "status": "deleted"}
 
 
 # ── Scheduling ──────────────────────────────────────────────────────────────────
@@ -175,14 +318,24 @@ class ScheduleRequest(BaseModel):
     detail_wait_selector: str = "h1"
     max_scrolls: int = 10
     max_items: int = 10
+    selectors: Optional[dict[str, str]] = None
 
 
 @router.post("/schedules", dependencies=[Depends(require_auth)])
 def create_schedule(body: ScheduleRequest, db: Session = Depends(get_db)):
+    try:
+        target_url = validate_public_http_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
 
-    schedule = ScheduledScrape(**body.model_dump())
+    data = body.model_dump()
+    selectors = data.pop("selectors", None)
+    data["url"] = target_url
+    data["selectors_json"] = json.dumps(selectors) if selectors else None
+    schedule = ScheduledScrape(**data)
     db.add(schedule)
     db.commit()
     db.refresh(schedule)
@@ -237,14 +390,32 @@ def delete_schedule(schedule_id: int, db: Session = Depends(get_db)):
 # ── Export ────────────────────────────────────────────────────────────────────
 
 @router.get("/export", dependencies=[Depends(require_auth)])
-def export_csv():
-    buffer = pages_to_csv()
-    filename = f"scraped_pages_{datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')}.csv"
-    return StreamingResponse(
-        iter([buffer.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
-    )
+def export_data(format: str = "csv", full: bool = False):
+    fmt = format.lower().strip()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    if fmt == "csv":
+        buffer = pages_to_csv(full=full)
+        return StreamingResponse(
+            iter([buffer.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.csv"},
+        )
+    if fmt == "json":
+        payload = pages_to_json()
+        return StreamingResponse(
+            iter([payload]),
+            media_type="application/json",
+            headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.json"},
+        )
+    if fmt in ("md", "markdown"):
+        payload = pages_to_markdown()
+        return StreamingResponse(
+            iter([payload]),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.md"},
+        )
+    raise HTTPException(status_code=400, detail="Unsupported export format (use csv, json, or md)")
 
 
 class S3ExportRequest(BaseModel):
@@ -259,6 +430,21 @@ def export_to_s3(body: S3ExportRequest):
         return result
     except (ValueError, RuntimeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "web-scraper-api",
+        "status": "ok",
+        "docs": "/api/docs",
+        "health": "/api/health",
+    }
+
+
+@app.get("/health")
+def root_health():
+    return {"status": "ok"}
 
 
 @router.get("/health")

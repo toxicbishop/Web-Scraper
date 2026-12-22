@@ -31,6 +31,63 @@ export interface ScrapeOptions {
   item_selector?: string;
   detail_wait_selector?: string;
   max_items?: number;
+  selectors?: Record<string, string>;
+}
+
+export interface JobItem {
+  job_id: number;
+  url: string;
+  mode: string;
+  status: string;
+  created_at: string;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export interface PageSummary {
+  id: number;
+  url: string;
+  title: string;
+  scraped_at: string;
+  content_preview: string;
+  has_extracted_data?: boolean;
+}
+
+export interface ExtractedData {
+  meta_description?: string;
+  links?: string[];
+  fields?: Record<string, string | string[] | null>;
+}
+
+export interface PageDetail {
+  id: number;
+  url: string;
+  title: string;
+  content: string;
+  content_hash: string;
+  extracted_data: ExtractedData | null;
+  scraped_at: string;
+  last_seen_at: string;
+}
+
+export interface StatsSummary {
+  total_pages: number;
+  total_jobs: number;
+  jobs_by_status: {
+    queued: number;
+    running: number;
+    done: number;
+    failed: number;
+  };
+  active_schedules: number;
+  total_schedules: number;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  skip: number;
+  limit: number;
 }
 
 export async function triggerScrape(url: string, options: ScrapeOptions = {}) {
@@ -40,38 +97,32 @@ export async function triggerScrape(url: string, options: ScrapeOptions = {}) {
 
 export async function getJobStatus(job_id: number) {
   const { data } = await api.get(`/status/${job_id}`);
-  return data as {
-    job_id: number;
-    url: string;
-    status: string;
-    created_at: string;
-    finished_at: string | null;
-    error: string | null;
-  };
+  return data as JobItem;
 }
 
-export async function listPages(skip = 0, limit = 50) {
-  const { data } = await api.get("/data", { params: { skip, limit } });
-  return data as {
-    id: number;
-    url: string;
-    title: string;
-    scraped_at: string;
-    content_preview: string;
-  }[];
+export async function listJobs(params: { status?: string; skip?: number; limit?: number } = {}) {
+  const { data } = await api.get("/jobs", { params });
+  return data as PaginatedResponse<JobItem>;
+}
+
+export async function getStats() {
+  const { data } = await api.get("/stats");
+  return data as StatsSummary;
+}
+
+export async function listPages(params: { q?: string; domain?: string; skip?: number; limit?: number } = {}) {
+  const { data } = await api.get("/data", { params });
+  return data as PaginatedResponse<PageSummary>;
 }
 
 export async function getPage(id: number) {
   const { data } = await api.get(`/data/${id}`);
-  return data as {
-    id: number;
-    url: string;
-    title: string;
-    content: string;
-    content_hash: string;
-    scraped_at: string;
-    last_seen_at: string;
-  };
+  return data as PageDetail;
+}
+
+export async function deletePage(id: number) {
+  const { data } = await api.delete(`/data/${id}`);
+  return data as { id: number; status: string };
 }
 
 // ── Schedules ─────────────────────────────────────────────────────────────────
@@ -116,16 +167,25 @@ export async function deleteSchedule(id: number) {
 
 // ── Export ────────────────────────────────────────────────────────────────────
 
-export async function downloadCsv() {
-  const response = await api.get("/export", { responseType: "blob" });
+export type ExportFormat = "csv" | "json" | "md";
+
+export async function downloadExport(format: ExportFormat = "csv", full = false) {
+  const response = await api.get("/export", {
+    params: { format, full },
+    responseType: "blob",
+  });
   const url = window.URL.createObjectURL(new Blob([response.data]));
   const a = document.createElement("a");
   a.href = url;
-  a.download = `scraped_pages_${Date.now()}.csv`;
+  a.download = `scraped_pages_${Date.now()}.${format}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   window.URL.revokeObjectURL(url);
+}
+
+export async function downloadCsv(full = false) {
+  return downloadExport("csv", full);
 }
 
 export async function exportToS3(bucket?: string, key_prefix = "scraper-exports") {

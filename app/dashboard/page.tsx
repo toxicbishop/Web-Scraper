@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { health, listPages } from "@/lib/api";
+import { getStats, health, listPages, PageSummary, StatsSummary } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import PageRow from "@/components/PageRow";
 import PipelineTrace from "@/components/PipelineTrace";
@@ -9,7 +9,8 @@ import Link from "next/link";
 export default function Dashboard() {
   const { token } = useAuthStore();
   const [online, setOnline] = useState(false);
-  const [pages, setPages] = useState<Awaited<ReturnType<typeof listPages>>>([]);
+  const [pages, setPages] = useState<PageSummary[]>([]);
+  const [stats, setStats] = useState<StatsSummary | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -35,8 +36,14 @@ export default function Dashboard() {
       if (!active) return;
       setLoading(true);
       try {
-        const data = await listPages(0, 5);
-        if (active) setPages(data);
+        const [data, statsData] = await Promise.all([
+          listPages({ skip: 0, limit: 5 }),
+          getStats(),
+        ]);
+        if (active) {
+          setPages(data.items);
+          setStats(statsData);
+        }
       } catch {
         // ignore
       } finally {
@@ -65,11 +72,18 @@ export default function Dashboard() {
         <PipelineTrace online={online} />
       </div>
 
-      <div className="grid grid-cols-3 gap-3 mb-8">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8">
         {[
-          { label: "pages scraped", value: token ? String(visiblePages.length) : "—" },
+          { label: "pages scraped", value: token ? String(stats?.total_pages ?? visiblePages.length) : "—" },
+          {
+            label: "jobs",
+            value: token && stats ? `${stats.total_jobs} (${stats.jobs_by_status.queued + stats.jobs_by_status.running} active)` : "—",
+          },
+          {
+            label: "schedules",
+            value: token && stats ? `${stats.active_schedules}/${stats.total_schedules}` : "—",
+          },
           { label: "api", value: online ? "online" : "offline", color: online ? "var(--success)" : "var(--danger)" },
-          { label: "auth", value: token ? "authenticated" : "signed out", color: token ? "var(--success)" : "var(--text-muted)" },
         ].map((m) => (
           <div key={m.label} className="border rounded-md p-4" style={{ borderColor: "var(--border)", background: "var(--panel)" }}>
             <p className="mono text-[11px] uppercase tracking-wider mb-1.5" style={{ color: "var(--text-muted)" }}>

@@ -116,7 +116,7 @@ All endpoints except `POST /token` and `GET /health` require `Authorization: Bea
 
 ```
 POST /token
-  body:    { "username": "admin", "password": "admin" }
+  body:    { "username": "<AUTH_USERNAME>", "password": "<password>" }
   returns: { "access_token": "..." }
 ```
 
@@ -137,13 +137,19 @@ POST /scrape
     // click_through mode
     "item_selector": "a.result",   // required for click_through
     "detail_wait_selector": "h1",
-    "max_items": 10
+    "max_items": 10,
+
+    // optional structured CSS field extraction
+    "selectors": { "heading": "h1", "price": ".price" }
   }
   returns: { "job_id": 1, "task_id": "...", "status": "queued", "mode": "static" }
 
 GET  /status/{job_id}     poll job status
-GET  /data                list scraped pages  (?skip=0&limit=20)
-GET  /data/{page_id}      full content of a page
+GET  /jobs                list crawl jobs (?status=done&skip=0&limit=20)
+GET  /stats               aggregate page, job, and schedule counts
+GET  /data                search/list scraped pages (?q=&domain=&skip=0&limit=20)
+GET  /data/{page_id}      full content and extracted_data of a page
+DELETE /data/{page_id}    delete a scraped page
 ```
 
 | Mode | When to use |
@@ -178,7 +184,7 @@ DELETE /schedules/{id}      remove schedule and cancel the Beat entry
 ### Export
 
 ```
-GET  /export          stream all scraped pages as a CSV download
+GET  /export          export scraped pages (?format=csv|json|md&full=false|true)
 POST /export/s3       upload CSV to S3
   body: { "bucket": "my-bucket", "key_prefix": "scraper-exports" }
   returns: { "bucket": "...", "key": "...", "url": "..." }
@@ -245,6 +251,8 @@ POST /export/s3
 | `DATABASE_URL` | yes | PostgreSQL connection string |
 | `REDIS_URL` | yes | Redis connection string |
 | `SECRET_KEY` | yes | JWT signing secret |
+| `AUTH_USERNAME` | yes | API login username |
+| `AUTH_PASSWORD_HASH` | yes* | PBKDF2 password hash (`python -m api.auth`); `*` or set `AUTH_PASSWORD` |
 | `FRONTEND_ORIGIN` | no | CORS allowed origin (default: http://localhost:3000) |
 | `RATE_LIMIT_DELAY` | no | Seconds between requests (default: 1.5) |
 | `AWS_ACCESS_KEY_ID` | S3 only | AWS credentials for S3 export |

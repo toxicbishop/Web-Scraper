@@ -1,11 +1,17 @@
 import hashlib
+import json
 import random
 import time
 import os
+from typing import Optional
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
 
+from scraper.security import validate_public_http_url
+
 RATE_LIMIT_DELAY = float(os.getenv("RATE_LIMIT_DELAY", "1.5"))
+MAX_REDIRECTS = 5
 
 # Rotate through a small pool of real desktop UAs instead of one static string —
 # a single hardcoded UA is itself a fingerprint.
@@ -29,9 +35,37 @@ def _random_ua() -> str:
     return random.choice(USER_AGENTS)
 
 
+def _attach_ssrf_guard(page) -> None:
+    """Abort browser requests targeting non-HTTP(S) schemes or private/internal hosts."""
+    def _handle_route(route):
+        req_url = route.request.url
+        scheme = urlsplit(req_url).scheme.lower()
+        if scheme in ("data", "blob", "about"):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url, resolve_dns=True)
+        except ValueError:
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/*", _handle_route)
+
+
+def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
+    """Use navigated detail URL when changed; otherwise disambiguate modal/inline items with a fragment."""
+    candidate = (current_url or "").strip()
+    if candidate and candidate != base_url:
+        return candidate
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, f"item-{idx + 1}"))
+
+
 # ── Standard single-page fetch (Playwright, stealth-aware) ─────────────────────
 
-def fetch_page(url: str) -> dict:
+def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
@@ -44,27 +78,39 @@ def fetch_page(url: str) -> dict:
             },
         )
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _jitter()
             html = page.content()
+            final_url = page.url or url
         finally:
             browser.close()
 
-    return parse_html(url, html)
+    return parse_html(final_url, html, selectors=selectors)
 
 
-def fetch_page_static(url: str) -> dict:
+def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
     import requests
 
+    current_url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     headers = {"User-Agent": _random_ua()}
-    response = requests.get(url, headers=headers, timeout=15)
-    response.raise_for_status()
+    response = None
+    for _ in range(MAX_REDIRECTS + 1):
+        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False)
+        if 300 <= response.status_code < 400 and "location" in response.headers:
+            next_url = urljoin(current_url, response.headers["location"])
+            current_url = validate_public_http_url(next_url)
+            continue
+        break
+    else:
+        raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")
 
-    return parse_html(url, response.text)
+    response.raise_for_status()
+    return parse_html(current_url, response.text, selectors=selectors)
 
 
 # ── Scroll-to-load (infinite-scroll feeds) ──────────────────────────────────────
@@ -74,18 +120,21 @@ def fetch_infinite_scroll(
     feed_selector: str = "body",
     max_scrolls: int = 10,
     scroll_pixels: int = 2000,
+    selectors: Optional[dict[str, str]] = None,
 ) -> dict:
     """
     Repeatedly scrolls a feed container and waits for lazy-loaded content,
     stopping early once scroll height stops growing (nothing new loaded)
     or once max_scrolls is hit.
     """
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
         context = browser.new_context(user_agent=_random_ua())
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
@@ -94,22 +143,25 @@ def fetch_infinite_scroll(
             last_height = 0
             for _ in range(max_scrolls):
                 page.evaluate(
-                    f'document.querySelector("{feed_selector}")?.scrollBy(0, {scroll_pixels})'
+                    "([sel, px]) => { const el = document.querySelector(sel); if (el) el.scrollBy(0, px); }",
+                    [feed_selector, scroll_pixels],
                 )
                 _jitter(1.0, 2.0)
 
                 new_height = page.evaluate(
-                    f'document.querySelector("{feed_selector}")?.scrollHeight || 0'
+                    "(sel) => document.querySelector(sel)?.scrollHeight || 0",
+                    feed_selector,
                 )
                 if new_height == last_height:
                     break  # nothing new loaded, stop early
                 last_height = new_height
 
             html = page.content()
+            final_url = page.url or url
         finally:
             browser.close()
 
-    return parse_html(url, html)
+    return parse_html(final_url, html, selectors=selectors)
 
 
 # ── Click-through extraction (list view → detail panel) ────────────────────────
@@ -119,6 +171,7 @@ def fetch_with_click_through(
     item_selector: str,
     detail_wait_selector: str = "h1",
     max_items: int = 10,
+    selectors: Optional[dict[str, str]] = None,
 ) -> list[dict]:
     """
     For sites where the list/summary view doesn't carry full data:
@@ -128,6 +181,7 @@ def fetch_with_click_through(
     Generic version of the pattern (site-agnostic selectors passed in by the
     caller) rather than hardcoded to one site's DOM.
     """
+    url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
     results: list[dict] = []
 
@@ -135,44 +189,98 @@ def fetch_with_click_through(
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
         context = browser.new_context(user_agent=_random_ua())
         page = context.new_page()
+        _attach_ssrf_guard(page)
 
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _jitter()
 
-            items = page.query_selector_all(item_selector)
-            for item in items[:max_items]:
+            for idx in range(max_items):
+                items = page.query_selector_all(item_selector)
+                if idx >= len(items):
+                    break
                 try:
-                    item.click()
+                    items[idx].click()
                     page.wait_for_selector(detail_wait_selector, timeout=8000)
                     _jitter(1.0, 2.5)
 
                     html = page.content()
-                    parsed = parse_html(url, html)
+                    item_url = _build_item_url(url, page.url, idx)
+                    parsed = parse_html(item_url, html, selectors=selectors)
                     if parsed:
                         results.append(parsed)
                 except Exception:
-                    continue  # skip items that fail to open/extract, keep going
+                    pass  # skip items that fail to open/extract, keep going
+
+                if page.url != url:
+                    page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                    _jitter()
         finally:
             browser.close()
 
     return results
 
 
-def parse_html(url: str, html: str) -> dict:
+def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) -> dict:
     soup = BeautifulSoup(html, "lxml")
 
     title = soup.title.get_text(strip=True) if soup.title else ""
+
+    meta_desc_tag = soup.find("meta", attrs={"name": "description"})
+    meta_description = (
+        (meta_desc_tag.get("content") or "").strip() if meta_desc_tag else ""
+    )
+
+    links: list[str] = []
+    seen_links: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        resolved = urljoin(url, anchor["href"].strip())
+        if urlsplit(resolved).scheme.lower() in ("http", "https") and resolved not in seen_links:
+            seen_links.add(resolved)
+            links.append(resolved)
+            if len(links) >= 50:
+                break
+
+    fields: dict[str, object] = {}
+    if selectors:
+        for field_name, css_selector in selectors.items():
+            key = (field_name or "").strip()
+            sel = (css_selector or "").strip()
+            if not key or not sel:
+                continue
+            try:
+                matches = [el.get_text(separator=" ", strip=True) for el in soup.select(sel)]
+            except Exception:
+                matches = []
+            matches = [m for m in matches if m]
+            if not matches:
+                fields[key] = None
+            elif len(matches) == 1:
+                fields[key] = matches[0]
+            else:
+                fields[key] = matches
 
     for tag in soup(["script", "style", "nav", "footer"]):
         tag.decompose()
 
     content = soup.get_text(separator=" ", strip=True)
-    content_hash = hashlib.sha256(content.encode()).hexdigest()
+    hash_input = content
+    if fields:
+        hash_input = f"{content}\n{json.dumps(fields, sort_keys=True)}"
+    content_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+
+    extracted: dict[str, object] = {}
+    if meta_description:
+        extracted["meta_description"] = meta_description
+    if links:
+        extracted["links"] = links
+    if fields:
+        extracted["fields"] = fields
 
     return {
         "url": url,
         "title": title,
         "content": content[:50000],
         "content_hash": content_hash,
+        "extracted_data": extracted or None,
     }
