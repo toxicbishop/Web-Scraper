@@ -1,7 +1,9 @@
 import hashlib
+import json
 import random
 import time
 import os
+from typing import Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
@@ -62,7 +64,7 @@ def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
 
 # ── Standard single-page fetch (Playwright, stealth-aware) ─────────────────────
 
-def fetch_page(url: str) -> dict:
+def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
     url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
@@ -86,10 +88,10 @@ def fetch_page(url: str) -> dict:
         finally:
             browser.close()
 
-    return parse_html(final_url, html)
+    return parse_html(final_url, html, selectors=selectors)
 
 
-def fetch_page_static(url: str) -> dict:
+def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
     import requests
 
     current_url = validate_public_http_url(url)
@@ -108,7 +110,7 @@ def fetch_page_static(url: str) -> dict:
         raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")
 
     response.raise_for_status()
-    return parse_html(current_url, response.text)
+    return parse_html(current_url, response.text, selectors=selectors)
 
 
 # ── Scroll-to-load (infinite-scroll feeds) ──────────────────────────────────────
@@ -118,6 +120,7 @@ def fetch_infinite_scroll(
     feed_selector: str = "body",
     max_scrolls: int = 10,
     scroll_pixels: int = 2000,
+    selectors: Optional[dict[str, str]] = None,
 ) -> dict:
     """
     Repeatedly scrolls a feed container and waits for lazy-loaded content,
@@ -158,7 +161,7 @@ def fetch_infinite_scroll(
         finally:
             browser.close()
 
-    return parse_html(final_url, html)
+    return parse_html(final_url, html, selectors=selectors)
 
 
 # ── Click-through extraction (list view → detail panel) ────────────────────────
@@ -168,6 +171,7 @@ def fetch_with_click_through(
     item_selector: str,
     detail_wait_selector: str = "h1",
     max_items: int = 10,
+    selectors: Optional[dict[str, str]] = None,
 ) -> list[dict]:
     """
     For sites where the list/summary view doesn't carry full data:
@@ -202,7 +206,7 @@ def fetch_with_click_through(
 
                     html = page.content()
                     item_url = _build_item_url(url, page.url, idx)
-                    parsed = parse_html(item_url, html)
+                    parsed = parse_html(item_url, html, selectors=selectors)
                     if parsed:
                         results.append(parsed)
                 except Exception:
@@ -217,20 +221,66 @@ def fetch_with_click_through(
     return results
 
 
-def parse_html(url: str, html: str) -> dict:
+def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) -> dict:
     soup = BeautifulSoup(html, "lxml")
 
     title = soup.title.get_text(strip=True) if soup.title else ""
+
+    meta_desc_tag = soup.find("meta", attrs={"name": "description"})
+    meta_description = (
+        (meta_desc_tag.get("content") or "").strip() if meta_desc_tag else ""
+    )
+
+    links: list[str] = []
+    seen_links: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        resolved = urljoin(url, anchor["href"].strip())
+        if urlsplit(resolved).scheme.lower() in ("http", "https") and resolved not in seen_links:
+            seen_links.add(resolved)
+            links.append(resolved)
+            if len(links) >= 50:
+                break
+
+    fields: dict[str, object] = {}
+    if selectors:
+        for field_name, css_selector in selectors.items():
+            key = (field_name or "").strip()
+            sel = (css_selector or "").strip()
+            if not key or not sel:
+                continue
+            try:
+                matches = [el.get_text(separator=" ", strip=True) for el in soup.select(sel)]
+            except Exception:
+                matches = []
+            matches = [m for m in matches if m]
+            if not matches:
+                fields[key] = None
+            elif len(matches) == 1:
+                fields[key] = matches[0]
+            else:
+                fields[key] = matches
 
     for tag in soup(["script", "style", "nav", "footer"]):
         tag.decompose()
 
     content = soup.get_text(separator=" ", strip=True)
-    content_hash = hashlib.sha256(content.encode()).hexdigest()
+    hash_input = content
+    if fields:
+        hash_input = f"{content}\n{json.dumps(fields, sort_keys=True)}"
+    content_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+
+    extracted: dict[str, object] = {}
+    if meta_description:
+        extracted["meta_description"] = meta_description
+    if links:
+        extracted["links"] = links
+    if fields:
+        extracted["fields"] = fields
 
     return {
         "url": url,
         "title": title,
         "content": content[:50000],
         "content_hash": content_hash,
+        "extracted_data": extracted or None,
     }

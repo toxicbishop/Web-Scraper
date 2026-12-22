@@ -220,18 +220,42 @@ class ApiEndpointSecurityTests(unittest.TestCase):
         os.environ.pop("AUTH_PASSWORD", None)
 
         from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
         import api.main as main_mod
         import models.db as db_mod
+        import pipeline.export as export_mod
+        import pipeline.store as store_mod
+
+        cls._orig_engine = db_mod.engine
+        cls._orig_session_local = db_mod.SessionLocal
+        cls._orig_secret_key = main_mod.SECRET_KEY
+        test_engine = create_engine(
+            os.environ["DATABASE_URL"], connect_args={"check_same_thread": False}
+        )
+        db_mod.engine = test_engine
+        db_mod.SessionLocal = sessionmaker(bind=test_engine)
+        store_mod.SessionLocal = db_mod.SessionLocal
+        export_mod.SessionLocal = db_mod.SessionLocal
+        main_mod.init_db = db_mod.init_db
+        main_mod.SECRET_KEY = os.environ["SECRET_KEY"]
 
         cls.main_mod = main_mod
         cls.db_mod = db_mod
+        cls.store_mod = store_mod
+        cls.export_mod = export_mod
         cls.client = TestClient(main_mod.app)
-        cls.main_mod.init_db()
+        cls.db_mod.init_db()
 
     @classmethod
     def tearDownClass(cls):
         cls.client.close()
         cls.db_mod.engine.dispose()
+        cls.db_mod.engine = cls._orig_engine
+        cls.db_mod.SessionLocal = cls._orig_session_local
+        cls.store_mod.SessionLocal = cls._orig_session_local
+        cls.export_mod.SessionLocal = cls._orig_session_local
+        cls.main_mod.SECRET_KEY = cls._orig_secret_key
         os.environ.clear()
         os.environ.update(cls._orig_env)
         cls._tmpdir.cleanup()

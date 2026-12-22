@@ -1,3 +1,4 @@
+import json
 import os
 from celery import Celery
 from datetime import datetime
@@ -45,6 +46,7 @@ def scrape_url(
     item_selector: str = None,
     detail_wait_selector: str = "h1",
     max_items: int = 10,
+    selectors: dict = None,
 ):
     from scraper.fetcher import (
         fetch_page,
@@ -66,12 +68,14 @@ def scrape_url(
         saved_count = 0
 
         if mode == "playwright":
-            data = fetch_page(url)
+            data = fetch_page(url, selectors=selectors)
             page = save_page(data)
             saved_count = 1 if page else 0
 
         elif mode == "scroll":
-            data = fetch_infinite_scroll(url, feed_selector=feed_selector, max_scrolls=max_scrolls)
+            data = fetch_infinite_scroll(
+                url, feed_selector=feed_selector, max_scrolls=max_scrolls, selectors=selectors
+            )
             page = save_page(data)
             saved_count = 1 if page else 0
 
@@ -83,6 +87,7 @@ def scrape_url(
                 item_selector=item_selector,
                 detail_wait_selector=detail_wait_selector,
                 max_items=max_items,
+                selectors=selectors,
             )
             for data in results:
                 page = save_page(data)
@@ -90,7 +95,7 @@ def scrape_url(
                     saved_count += 1
 
         else:
-            data = fetch_page_static(url)
+            data = fetch_page_static(url, selectors=selectors)
             page = save_page(data)
             saved_count = 1 if page else 0
 
@@ -131,7 +136,7 @@ def run_scheduled_scrape(schedule_id: int):
         if not schedule or not schedule.enabled:
             return {"status": "skipped", "reason": "schedule missing or disabled"}
 
-        job = ScrapeJob(url=schedule.url, status="queued")
+        job = ScrapeJob(url=schedule.url, mode=schedule.mode, status="queued")
         db.add(job)
         db.commit()
         db.refresh(job)
@@ -139,6 +144,7 @@ def run_scheduled_scrape(schedule_id: int):
         schedule.last_triggered_at = datetime.utcnow()
         db.commit()
 
+        selectors = json.loads(schedule.selectors_json) if schedule.selectors_json else None
         scrape_url.delay(
             schedule.url,
             job_id=job.id,
@@ -148,6 +154,7 @@ def run_scheduled_scrape(schedule_id: int):
             item_selector=schedule.item_selector,
             detail_wait_selector=schedule.detail_wait_selector,
             max_items=schedule.max_items,
+            selectors=selectors,
         )
         return {"status": "ok", "schedule_id": schedule_id, "job_id": job.id}
     finally:

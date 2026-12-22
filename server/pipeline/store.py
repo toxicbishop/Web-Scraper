@@ -1,3 +1,4 @@
+import json
 import redis
 import os
 from datetime import datetime
@@ -53,6 +54,9 @@ def save_page(data: dict):
         print(f"[pipeline] Duplicate skipped: {data['url']}")
         return None
 
+    extracted = data.get("extracted_data")
+    extracted_json = json.dumps(extracted) if extracted else None
+
     db = SessionLocal()
     try:
         existing = db.query(ScrapedPage).filter_by(url=data["url"]).first()
@@ -61,6 +65,7 @@ def save_page(data: dict):
             existing.content = data["content"]
             existing.title = data["title"]
             existing.content_hash = data["content_hash"]
+            existing.extracted_data = extracted_json
             existing.last_seen_at = datetime.utcnow()
             existing.status = "done"
             db.commit()
@@ -72,6 +77,7 @@ def save_page(data: dict):
                 title=data["title"],
                 content=data["content"],
                 content_hash=data["content_hash"],
+                extracted_data=extracted_json,
                 status="done",
             )
             db.add(page)

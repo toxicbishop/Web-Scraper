@@ -33,6 +33,7 @@ export default function ScrapePage() {
   const [mode, setMode] = useState<ScrapeMode>("static");
   const [feedSelector, setFeedSelector] = useState("body");
   const [itemSelector, setItemSelector] = useState("");
+  const [selectorsInput, setSelectorsInput] = useState("");
   const [job, setJob] = useState<Awaited<ReturnType<typeof getJobStatus>> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +44,23 @@ export default function ScrapePage() {
       setError("item_selector is required for click_through mode");
       return;
     }
+    let parsedSelectors: Record<string, string> | undefined;
+    if (selectorsInput.trim()) {
+      try {
+        const raw = JSON.parse(selectorsInput);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          setError("selectors must be a JSON object of { field: cssSelector }");
+          return;
+        }
+        parsedSelectors = Object.fromEntries(
+          Object.entries(raw).map(([k, v]) => [k, String(v)])
+        );
+      } catch {
+        setError("selectors must be valid JSON (e.g. {\"heading\": \"h1\"})");
+        return;
+      }
+    }
+
     setBusy(true);
     setError("");
     try {
@@ -50,6 +68,7 @@ export default function ScrapePage() {
         mode,
         feed_selector: feedSelector,
         item_selector: itemSelector || undefined,
+        selectors: parsedSelectors,
       });
       setJob(await getJobStatus(res.job_id));
     } catch (e: unknown) {
@@ -149,6 +168,20 @@ export default function ScrapePage() {
           </div>
         )}
 
+        <div className="mb-4">
+          <label className="mono text-[11px] uppercase tracking-wider block mb-1.5" style={{ color: "var(--text-muted)" }}>
+            css selectors (optional json)
+          </label>
+          <input
+            type="text"
+            value={selectorsInput}
+            onChange={(e) => setSelectorsInput(e.target.value)}
+            placeholder='{"heading": "h1", "price": ".price"}'
+            className="mono w-full rounded-md px-3 py-2 text-sm focus:outline-none"
+            style={{ background: "var(--bg)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
+          />
+        </div>
+
         {error && <p className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
 
         <button
@@ -173,9 +206,14 @@ export default function ScrapePage() {
             {job.finished_at && ` · finished ${new Date(job.finished_at).toLocaleTimeString()}`}
           </p>
           {job.error && <p className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{job.error}</p>}
-          <button onClick={refresh} disabled={busy} className="mono text-[11px] disabled:opacity-40" style={{ color: "var(--info)" }}>
-            {busy ? "refreshing…" : "refresh status →"}
-          </button>
+          <div className="flex items-center gap-4">
+            <button onClick={refresh} disabled={busy} className="mono text-[11px] disabled:opacity-40" style={{ color: "var(--info)" }}>
+              {busy ? "refreshing…" : "refresh status →"}
+            </button>
+            <Link href="/jobs" className="mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              view all jobs →
+            </Link>
+          </div>
         </div>
       )}
     </div>
