@@ -205,6 +205,11 @@ class StructuredExtractionAndFeaturesTests(unittest.TestCase):
         bad_exp = self.client.get("/api/export", params={"format": "xml"}, headers=headers)
         self.assertEqual(bad_exp.status_code, 400)
 
+        # Root and health endpoints (Render root & /api/health)
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
+        self.assertEqual(self.client.get("/api/health").json(), {"status": "ok"})
+
         # DELETE /api/data/{id}
         del_resp = self.client.delete(f"/api/data/{p2.id}", headers=headers)
         self.assertEqual(del_resp.status_code, 200)

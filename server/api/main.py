@@ -432,6 +432,21 @@ def export_to_s3(body: S3ExportRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "web-scraper-api",
+        "status": "ok",
+        "docs": "/api/docs",
+        "health": "/api/health",
+    }
+
+
+@app.get("/health")
+def root_health():
+    return {"status": "ok"}
+
+
 @router.get("/health")
 def health():
     return {"status": "ok"}
