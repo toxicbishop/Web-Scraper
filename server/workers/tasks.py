@@ -1,11 +1,13 @@
 import json
 import os
+from uuid import uuid4
 from celery import Celery
 from celery.exceptions import Retry
 from dotenv import load_dotenv
 
 load_dotenv()
 from models.db import SessionLocal, ScrapeJob, ScheduledScrape, utcnow
+from models.jobs import transition, JobStopped
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CELERY_ALWAYS_EAGER = os.getenv("CELERY_ALWAYS_EAGER", "false").lower() in ("true", "1", "yes")
@@ -47,35 +49,38 @@ class DispatchError(RuntimeError):
     pass
 
 
-def dispatch_scrape(db, url, mode, **options):
-    job = ScrapeJob(url=url, mode=mode, status="queued")
+def dispatch_scrape(db, url, mode, *, retry_of=None, background_tasks=None, **options):
+    job = ScrapeJob(url=url, mode=mode, status="queued", options_json=json.dumps(options),
+                    retry_of=retry_of)
     db.add(job)
+    db.flush()
+    message = f"Retry of job #{retry_of} queued" if retry_of else "Job queued"
+    transition(db, job.id, "queued", message, 0)
+    if app.conf.task_always_eager and background_tasks is not None:
+        job.celery_task_id = str(uuid4())
+        db.commit()
+        background_tasks.add_task(
+            scrape_url.apply, args=[url], kwargs=dict(job_id=job.id, mode=mode, **options),
+            task_id=job.celery_task_id,
+        )
+        return job
+
     db.commit()  # Workers need to see this row before dispatch.
     try:
         task = scrape_url.delay(url, job_id=job.id, mode=mode, **options)
     except Exception as exc:
-        db.rollback()
-        job.status = "failed"
-        job.finished_at = utcnow()
-        job.error = "Could not submit the scrape to the queue."
-        db.commit()
-        raise DispatchError(job.error) from exc
+        message = "Could not submit the scrape to the queue."
+        try:
+            transition(db, job.id, "failed", message, error=message)
+            db.commit()
+        except JobStopped:
+            db.rollback()
+        raise DispatchError(message) from exc
 
     job.celery_task_id = task.id
     db.commit()
-    db.refresh(job)  # Inline execution may already be finished.
+    db.refresh(job)
     return job
-
-
-def set_job_state(job_id, status, error=None):
-    if job_id is None:
-        return
-    with SessionLocal.begin() as db:
-        job = db.get(ScrapeJob, job_id)
-        if job:
-            job.status = status
-            job.error = error
-            job.finished_at = utcnow() if status in ("done", "failed", "skipped") else None
 
 
 @app.task(bind=True, max_retries=3, default_retry_delay=10)
@@ -99,59 +104,67 @@ def scrape_url(
     )
     from pipeline.store import save_page
 
+    def record(status, message, progress=None, error=None):
+        if job_id is not None:
+            with SessionLocal.begin() as db:
+                transition(db, job_id, status, message, progress, error)
+
+    def step(label, index, total):
+        record("running", f"{label} {index} of {total}", 15 + 50 * index // total)
+
     try:
-        set_job_state(job_id, "running")
-        saved_count = 0
-
+        record("running", f"Attempt {self.request.retries + 1} started", 5)
+        record("running", f"Fetching page in {mode} mode", 15)
         if mode == "playwright":
-            data = fetch_page(url, selectors=selectors)
-            page = save_page(data)
-            saved_count = 1 if page else 0
-
+            results = [fetch_page(url, selectors=selectors)]
         elif mode == "scroll":
-            data = fetch_infinite_scroll(
-                url, feed_selector=feed_selector, max_scrolls=max_scrolls, selectors=selectors
-            )
-            page = save_page(data)
-            saved_count = 1 if page else 0
-
+            results = [fetch_infinite_scroll(
+                url, feed_selector=feed_selector, max_scrolls=max_scrolls,
+                selectors=selectors, on_step=step,
+            )]
         elif mode == "click_through":
             if not item_selector:
                 raise ValueError("item_selector is required for click_through mode")
             results = fetch_with_click_through(
-                url,
-                item_selector=item_selector,
-                detail_wait_selector=detail_wait_selector,
-                max_items=max_items,
-                selectors=selectors,
+                url, item_selector=item_selector, detail_wait_selector=detail_wait_selector,
+                max_items=max_items, selectors=selectors, on_step=step,
             )
-            for data in results:
-                page = save_page(data)
-                if page:
-                    saved_count += 1
-
         else:
-            data = fetch_page_static(url, selectors=selectors)
-            page = save_page(data)
-            saved_count = 1 if page else 0
+            results = [fetch_page_static(url, selectors=selectors)]
+
+        record("running", f"Extracted {len(results)} result(s). Checking content", 70)
+        saved_count = 0
+        for index, data in enumerate(results, 1):
+            progress = 70 + 25 * index // len(results)
+            if save_page(data, job_id=job_id, progress=progress):
+                saved_count += 1
+            else:
+                record("running", f"Skipped duplicate or low-quality result {index}", progress)
 
         if saved_count:
-            set_job_state(job_id, "done")
+            record("done", f"Completed with {saved_count} page(s) saved", 100)
         else:
-            set_job_state(job_id, "skipped", "No pages saved. Results were empty, low quality or duplicates.")
+            message = "No pages saved. Results were empty, low quality or duplicates."
+            record("skipped", message, 100, message)
         return {"status": "ok" if saved_count else "skipped", "url": url, "mode": mode, "saved": saved_count}
+    except JobStopped:
+        return {"status": "cancelled"}
     except Exception as exc:
-        if self.request.retries >= self.max_retries:
-            set_job_state(job_id, "failed", str(exc))
-            raise
-        set_job_state(job_id, "retrying", str(exc))
         try:
-            raise self.retry(exc=exc)
-        except Retry:
-            raise
-        except Exception as retry_error:
-            set_job_state(job_id, "failed", f"Retry failed: {retry_error}")
-            raise
+            if self.request.retries >= self.max_retries:
+                record("failed", f"Scrape failed: {exc}", error=str(exc))
+                raise
+            record("retrying", f"Retry scheduled: {exc}", error=str(exc))
+            try:
+                raise self.retry(exc=exc)
+            except Retry:
+                raise
+            except Exception as retry_error:
+                message = f"Retry failed: {retry_error}"
+                record("failed", message, error=message)
+                raise
+        except JobStopped:
+            return {"status": "cancelled"}
 
 
 @app.task

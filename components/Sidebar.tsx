@@ -1,83 +1,58 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useRef } from "react";
 import { useAuthStore } from "@/lib/store";
+import { Icon, type IconName } from "./Console";
 
-const routes = [
-  { href: "/dashboard", label: "dashboard" },
-  { href: "/scrape",    label: "scrape" },
-  { href: "/jobs",      label: "jobs" },
-  { href: "/schedules", label: "schedules" },
-  { href: "/pages",     label: "pages" },
-  { href: "/auth",      label: "auth" },
+const routes: [string, string, IconName][] = [
+  ["/dashboard", "Dashboard", "dashboard"], ["/scrape", "New scrape", "plus"],
+  ["/jobs", "Jobs", "jobs"], ["/pages", "Pages", "pages"],
+  ["/schedules", "Schedules", "schedules"], ["/exports", "Exports", "exports"],
 ];
 
-export default function Sidebar() {
-  const pathname = usePathname();
+function Brand() {
+  return <Link className="brand" href="/dashboard"><span><Icon name="logo" size={21} /></span>Web Scraper</Link>;
+}
+
+function Navigation({ close }: { close?: () => void }) {
+  const path = usePathname();
   const { token, clearToken } = useAuthStore();
+  return <div className="nav-body">
+    <div className="bar" onClick={close}>
+      <Brand />
+      {close && <button className="icon-btn" aria-label="Close navigation"><Icon name="close" /></button>}
+    </div>
+    <nav aria-label="Workspace" onClick={close}>
+      <div className="eyebrow">Workspace</div>
+      {routes.map(([href, label, name]) => (
+        <Link key={href} href={href} aria-current={path === href ? "page" : undefined}>
+          <Icon name={name} />{label}
+        </Link>
+      ))}
+    </nav>
+    <div className="account">
+      {token ? <>
+        <span className="inline"><span className="dot online" />Signed in</span>
+        <button className="icon-btn" aria-label="Sign out" title="Sign out"
+          onClick={() => { clearToken(); close?.(); }}><Icon name="out" /></button>
+      </> : <Link className="inline" onClick={close} href="/auth"><Icon name="auth" />Sign in</Link>}
+    </div>
+  </div>;
+}
 
-  return (
-    <aside
-      className="w-64 flex flex-col min-h-screen border-r"
-      style={{ background: "var(--panel)", borderColor: "var(--border)" }}
-    >
-      <div className="px-5 py-5 border-b" style={{ borderColor: "var(--border)" }}>
-        <p className="mono text-[13px] tracking-tight" style={{ color: "var(--text-primary)" }}>
-          web-scraper
-        </p>
-        <p className="mono text-[11px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-          crawl console
-        </p>
-      </div>
-
-      <nav className="flex-1 py-6 px-5">
-        <div className="relative">
-          <div className="absolute left-[5px] top-1 bottom-1 trace-line w-px" />
-          {routes.map(({ href, label }) => {
-            const active = pathname.startsWith(href);
-            return (
-              <Link key={href} href={href} className="group relative flex items-start gap-3 py-2.5">
-                <span
-                  className="relative z-10 mt-1.5 w-[11px] h-[11px] flex-shrink-0 border rounded-[2px] transition-colors"
-                  style={{
-                    background: active ? "var(--accent)" : "var(--panel)",
-                    borderColor: active ? "var(--accent)" : "var(--border-strong)",
-                  }}
-                />
-                <div>
-                  <p
-                    className="mono text-[13px] leading-none transition-colors"
-                    style={{ color: active ? "var(--text-primary)" : "var(--text-secondary)" }}
-                  >
-                    /{label}
-                  </p>
-                </div>
-              </Link>
-            );
-          })}
-        </div>
-      </nav>
-
-      <div className="px-5 py-4 border-t" style={{ borderColor: "var(--border)" }}>
-        <div className="flex items-center gap-2 mb-3">
-          <span
-            className="w-1.5 h-1.5 rounded-full"
-            style={{ background: token ? "var(--success)" : "var(--danger)" }}
-          />
-          <p className="mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            {token ? "authenticated" : "no token"}
-          </p>
-        </div>
-        {token && (
-          <button
-            onClick={clearToken}
-            className="mono text-[11px] transition-colors"
-            style={{ color: "var(--text-muted)" }}
-          >
-            sign out →
-          </button>
-        )}
-      </div>
-    </aside>
-  );
+export default function Sidebar() {
+  const drawer = useRef<HTMLDialogElement>(null);
+  return <>
+    <aside className="rail"><Navigation /></aside>
+    <div className="mobile-bar">
+      <Brand />
+      <button className="icon-btn" aria-label="Open navigation" aria-haspopup="dialog"
+        onClick={() => drawer.current?.showModal()}><Icon name="menu" size={22} /></button>
+    </div>
+    <dialog aria-label="Navigation" className="drawer" ref={drawer}
+      onClick={e => { if (e.target === drawer.current) drawer.current.close(); }}>
+      <Navigation close={() => drawer.current?.close()} />
+    </dialog>
+  </>;
 }

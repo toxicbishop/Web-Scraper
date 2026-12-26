@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -47,6 +47,7 @@ class ReliabilityTests(unittest.TestCase):
         cls.main, cls.db, cls.store, cls.export, cls.tasks = main, db, store, export, tasks
 
     def setUp(self):
+        self.main.limiter.reset()
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         engine = create_engine(f"sqlite:///{root.name}/db.sqlite", connect_args={"check_same_thread": False})
@@ -73,6 +74,121 @@ class ReliabilityTests(unittest.TestCase):
 
     def schedule(self, **options):
         return self.client.post("/api/schedules", json={"url": URL, **options})
+
+    def enqueue(self, **options):
+        with patch.object(self.tasks.scrape_url, "delay", return_value=Mock(id="job-test")):
+            response = self.client.post("/api/scrape", json={"url": URL, **options})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["job_id"]
+
+    def test_cancel_before_delivery_is_terminal(self):
+        job_id = self.enqueue()
+        path = f"/api/jobs/{job_id}/cancel"
+        self.assertEqual(self.client.post(path).status_code, 200)
+        with patch("scraper.fetcher.fetch_page_static", side_effect=AssertionError("fetched after cancel")):
+            self.assertEqual(self.tasks.scrape_url.run(URL, job_id=job_id)["status"], "cancelled")
+        self.assertEqual(self.client.get("/api/stats").json()["jobs_by_status"]["cancelled"], 1)
+        self.assertEqual(self.client.get("/api/jobs?status=cancelled").json()["total"], 1)
+        self.assertEqual(self.client.post(path).status_code, 409)
+
+    def test_cancel_during_fetch_prevents_write_and_retry(self):
+        job_id = self.enqueue()
+        statuses = []
+
+        def slow_fetch(*args, **kwargs):
+            statuses.append(self.client.get(f"/api/status/{job_id}").json()["status"])
+            statuses.append(self.client.post(f"/api/jobs/{job_id}/cancel").status_code)
+            return {"url": URL, "title": "A", "content": "A", "content_hash": "hash-A"}
+
+        with patch("scraper.fetcher.fetch_page_static", side_effect=slow_fetch):
+            self.tasks.scrape_url.run(URL, job_id=job_id)
+        self.assertEqual(statuses, ["running", 200])
+        self.assertEqual(self.client.get("/api/stats").json()["total_pages"], 0)
+        self.assertEqual(self.client.get(f"/api/status/{job_id}").json()["status"], "cancelled")
+
+    def test_retry_preserves_options_and_history(self):
+        options = dict(mode="click_through", item_selector=".product", max_items=3,
+                       detail_wait_selector="h2", selectors={"title": "h2"})
+        job_id = self.enqueue(**options)
+        path = f"/api/jobs/{job_id}"
+        self.assertEqual(self.client.post(path + "/retry").status_code, 409)
+        self.client.post(path + "/cancel")
+        with patch.object(self.tasks.scrape_url, "delay", return_value=Mock(id="job-retry")) as send:
+            response = self.client.post(path + "/retry")
+        self.assertEqual(response.status_code, 200, response.text)
+        new_id = response.json()["job_id"]
+        self.assertNotEqual(new_id, job_id)
+        for key, value in options.items():
+            self.assertEqual(send.call_args.kwargs[key], value)
+        self.assertEqual(self.client.get(f"/api/status/{new_id}").json()["retry_of"], job_id)
+        self.assertEqual(self.client.get(f"/api/status/{job_id}").json()["status"], "cancelled")
+
+    def test_actions_require_access_and_existing_jobs(self):
+        for action in ["cancel", "retry"]:
+            path = f"/api/jobs/999/{action}"
+            self.assertEqual(self.client.post(path, headers={"Authorization": ""}).status_code, 401)
+            self.assertEqual(self.client.post(path).status_code, 404)
+
+    def test_cancel_pending_retry_prevents_delayed_delivery(self):
+        from celery.exceptions import Retry
+        job_id = self.enqueue()
+        task = self.tasks.scrape_url
+        with patch("scraper.fetcher.fetch_page_static", side_effect=TimeoutError("timeout")), \
+                patch.object(task, "retry", side_effect=Retry()):
+            with self.assertRaises(Retry):
+                task.run(URL, job_id=job_id)
+        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/cancel").status_code, 200)
+        self.assertEqual(task.run(URL, job_id=job_id)["status"], "cancelled")
+        detail = self.client.get(f"/api/status/{job_id}").json()
+        self.assertEqual([event["status"] for event in detail["events"][-2:]], ["retrying", "cancelled"])
+        self.assertIsNone(detail["error"])
+
+    def test_legacy_job_has_no_invented_options_or_results(self):
+        with self.session.begin() as db:
+            db.add(self.db.ScrapeJob(url=URL, mode="click_through", status="done"))
+        self.save()
+        job = self.client.get("/api/status/1").json()
+        self.assertFalse(job["can_retry"])
+        self.assertEqual(job["results"], [])
+        self.assertEqual(self.client.post("/api/jobs/1/retry").status_code, 409)
+
+    def test_deleted_result_does_not_reappear_if_sqlite_reuses_the_id(self):
+        job_id = self.enqueue()
+        item = {"url": URL, "title": "A", "content": "A", "content_hash": "hash-A"}
+        with patch("scraper.fetcher.fetch_page_static", return_value=item):
+            self.tasks.scrape_url.run(URL, job_id=job_id)
+        path = f"/api/status/{job_id}"
+        saved_id = self.client.get(path).json()["results"][0]["id"]
+        self.client.delete(f"/api/data/{saved_id}")
+        self.save("A", "https://example.org/another-page")
+        self.assertEqual(self.client.get(path).json()["results"], [])
+
+    def test_live_log_and_results_are_scoped_to_the_job(self):
+        self.save("other", "https://other.example.org")
+        job_id = self.enqueue(mode="click_through", item_selector=".item")
+        path = f"/api/status/{job_id}"
+        self.assertEqual(self.client.get(path).json()["progress"], 0)
+        results = [{"url": f"{URL}/{i}", "title": f"Title {i}", "content": f"Preview {i}",
+                    "content_hash": f"hash-{i}"} for i in range(2)]
+        with patch("scraper.fetcher.fetch_with_click_through", return_value=results):
+            self.tasks.scrape_url.run(URL, job_id=job_id, mode="click_through", item_selector=".item")
+        result = self.client.get(path).json()
+        self.assertEqual(result["progress"], 100)
+        self.assertEqual([p["content_preview"] for p in result["results"]], ["Preview 0", "Preview 1"])
+        self.assertEqual(result["events"][0]["status"], "queued")
+        self.assertEqual(result["events"][-1]["status"], "done")
+        self.assertTrue(any(0 < event["progress"] < 100 for event in result["events"]))
+        self.assertEqual(self.client.post(f"/api/jobs/{job_id}/cancel").status_code, 409)
+        self.client.delete("/api/data/" + str(result["results"][0]["id"]))
+        self.assertEqual(len(self.client.get(path).json()["results"]), 1)
+
+    def test_background_demo_returns_queued_then_completes(self):
+        self.set_eager(True)
+        item = {"url": URL, "title": "local", "content": "text", "content_hash": "local-hash"}
+        with patch("scraper.fetcher.fetch_page_static", return_value=item):
+            response = self.client.post("/api/scrape?background=true", json={"url": URL})
+        self.assertEqual(response.json()["status"], "queued")
+        self.assertEqual(self.client.get("/api/status/1").json()["status"], "done")
 
     def test_deleted_page_can_be_saved_again(self):
         row = self.save()

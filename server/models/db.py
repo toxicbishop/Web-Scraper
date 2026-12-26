@@ -54,6 +54,22 @@ class ScrapeJob(Base):
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     error = Column(Text, nullable=True)
+    options_json = Column(Text, nullable=True)
+    retry_of = Column(Integer, nullable=True)
+    progress = Column(Integer, default=0)
+
+
+class JobEvent(Base):
+    __tablename__ = "job_events"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(Integer, index=True, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+    status = Column(String, nullable=False)
+    message = Column(Text, nullable=False)
+    progress = Column(Integer, nullable=False)
+    page_id = Column(Integer, nullable=True)
+    page_hash = Column(String(64), nullable=True)
 
 
 class ScheduledScrape(Base):
@@ -93,6 +109,9 @@ def _ensure_columns():
     migrations = [
         ("scraped_pages", "extracted_data", "TEXT"),
         ("scrape_jobs", "mode", "VARCHAR"),
+        ("scrape_jobs", "options_json", "TEXT"),
+        ("scrape_jobs", "retry_of", "INTEGER"),
+        ("scrape_jobs", "progress", "INTEGER DEFAULT 0"),
         ("scheduled_scrapes", "selectors_json", "TEXT"),
     ]
     inspector = inspect(engine)

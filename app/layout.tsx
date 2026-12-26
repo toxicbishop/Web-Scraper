@@ -27,9 +27,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         className={`${mono.variable} ${sans.variable} font-sans antialiased`}
         style={{ background: "var(--bg)", color: "var(--text-primary)" }}
       >
-        <div className="flex min-h-screen">
+        <div className="shell">
           <Sidebar />
-          <main className="flex-1 overflow-auto">{children}</main>
+          <main id="content">{children}</main>
         </div>
       </body>
     </html>

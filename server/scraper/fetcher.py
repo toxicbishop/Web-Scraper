@@ -121,6 +121,7 @@ def fetch_infinite_scroll(
     max_scrolls: int = 10,
     scroll_pixels: int = 2000,
     selectors: Optional[dict[str, str]] = None,
+    on_step=None,
 ) -> dict:
     """
     Repeatedly scrolls a feed container and waits for lazy-loaded content,
@@ -141,7 +142,9 @@ def fetch_infinite_scroll(
             _jitter()
 
             last_height = 0
-            for _ in range(max_scrolls):
+            for idx in range(max_scrolls):
+                if on_step:
+                    on_step("Scroll", idx + 1, max_scrolls)
                 page.evaluate(
                     "([sel, px]) => { const el = document.querySelector(sel); if (el) el.scrollBy(0, px); }",
                     [feed_selector, scroll_pixels],
@@ -172,6 +175,7 @@ def fetch_with_click_through(
     detail_wait_selector: str = "h1",
     max_items: int = 10,
     selectors: Optional[dict[str, str]] = None,
+    on_step=None,
 ) -> list[dict]:
     """
     For sites where the list/summary view doesn't carry full data:
@@ -199,6 +203,8 @@ def fetch_with_click_through(
                 items = page.query_selector_all(item_selector)
                 if idx >= len(items):
                     break
+                if on_step:
+                    on_step("Item", idx + 1, min(max_items, len(items)))
                 try:
                     items[idx].click()
                     page.wait_for_selector(detail_wait_selector, timeout=8000)
@@ -210,7 +216,8 @@ def fetch_with_click_through(
                     if parsed:
                         results.append(parsed)
                 except Exception:
-                    pass  # skip items that fail to open/extract, keep going
+                    if on_step:
+                        on_step("Skipped item", idx + 1, min(max_items, len(items)))
 
                 if page.url != url:
                     page.goto(url, timeout=30000, wait_until="domcontentloaded")

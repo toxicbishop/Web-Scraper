@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 from models.db import SessionLocal, ScrapedPage, utcnow
+from models.jobs import transition
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 r = redis.from_url(
@@ -47,7 +48,7 @@ def is_low_quality(data: dict) -> bool:
     return not title and len(content) < MIN_CONTENT_CHARS
 
 
-def save_page(data: dict):
+def save_page(data: dict, *, job_id=None, progress=90):
     if is_low_quality(data):
         print(f"[pipeline] Low-quality result skipped: {data['url']}")
         return None
@@ -73,6 +74,9 @@ def save_page(data: dict):
         statement = insert(ScrapedPage).values(url=data["url"], **values)
         statement = statement.on_conflict_do_update(index_elements=["url"], set_=values)
         page = db.scalars(statement.returning(ScrapedPage)).one()
+        if job_id is not None:
+            # If cancellation won the race, JobStopped rolls back the page too.
+            transition(db, job_id, "running", f"Saved page #{page.id}", progress, page=page)
         db.commit()
         db.refresh(page)
 

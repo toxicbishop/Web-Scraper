@@ -1,4 +1,5 @@
 import json
+import logging
 from contextlib import asynccontextmanager
 import os
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import jwt
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header
+from fastapi import BackgroundTasks, FastAPI, APIRouter, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -18,7 +19,8 @@ from slowapi.errors import RateLimitExceeded
 from starlette.requests import Request
 
 from api.auth import load_secret_key, verify_configured_credentials
-from models.db import init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
+from models.jobs import ACTIVE, JobStopped, transition
+from models.db import JobEvent, init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
 from workers.tasks import dispatch_scrape, DispatchError, app as celery_app
 from models import db as database
 from pipeline import store
@@ -28,6 +30,8 @@ from pipeline.export import pages_to_csv, pages_to_json, pages_to_markdown, uplo
 from scraper.security import validate_public_http_url
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 SECRET_KEY = load_secret_key()
 ALGORITHM = "HS256"
@@ -134,23 +138,75 @@ def validate_scrape(body: ScrapeRequest):
 
 @router.post("/scrape", dependencies=[Depends(require_auth)])
 @limiter.limit("10/minute")
-def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
+def trigger_scrape(request: Request, body: ScrapeRequest, tasks: BackgroundTasks,
+                   background: bool = False, db: Session = Depends(get_db)):
+    return submit_job(db, body, tasks if background else None)
+
+
+def submit_job(db, body, tasks, retry_of=None):
     url = validate_scrape(body)
     try:
-        job = dispatch_scrape(db, url, **body.model_dump(exclude={"url"}))
+        job = dispatch_scrape(db, url, background_tasks=tasks, retry_of=retry_of,
+                              **body.model_dump(exclude={"url"}))
     except DispatchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {"job_id": job.id, "task_id": job.celery_task_id, "status": job.status, "mode": job.mode}
+    return {**job_summary(job), "task_id": job.celery_task_id}
+
+
+def job_summary(job):
+    return {
+        "job_id": job.id, "url": job.url, "mode": job.mode or "static", "status": job.status,
+        "created_at": job.created_at, "finished_at": job.finished_at, "error": job.error,
+        "progress": 100 if job.status in ("done", "skipped") else job.progress or 0,
+        "retry_of": job.retry_of, "can_retry": job.options_json is not None and job.status not in ACTIVE,
+    }
+
+
+def require_job(db, job_id):
+    job = db.get(ScrapeJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+@router.post("/jobs/{job_id}/cancel", dependencies=[Depends(require_auth)])
+def cancel_job(job_id: int, db: Session = Depends(get_db)):
+    job = require_job(db, job_id)
+    try:
+        transition(db, job_id, "cancelled", "Cancelled by user")
+    except JobStopped as exc:
+        raise HTTPException(status_code=409, detail="This job has already finished.") from exc
+    db.commit()
+    return job_summary(job)
+
+
+@router.post("/jobs/{job_id}/retry", dependencies=[Depends(require_auth)])
+@limiter.limit("10/minute")
+def retry_job(request: Request, job_id: int, tasks: BackgroundTasks,
+              background: bool = False, db: Session = Depends(get_db)):
+    job = require_job(db, job_id)
+    if job.status in ACTIVE:
+        raise HTTPException(status_code=409, detail="This job is still active.")
+    if not job.options_json:
+        raise HTTPException(status_code=409, detail="Settings unavailable for this older job.")
+    body = ScrapeRequest(url=job.url, mode=job.mode, **json.loads(job.options_json))
+    return submit_job(db, body, tasks if background else None, retry_of=job.id)
 
 
 @router.get("/status/{job_id}", dependencies=[Depends(require_auth)])
 def job_status(job_id: int, db: Session = Depends(get_db)):
-    job = db.query(ScrapeJob).filter_by(id=job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = require_job(db, job_id)
+    events = (db.query(JobEvent).filter_by(job_id=job_id)
+              .order_by(JobEvent.id.desc()).limit(200).all())
+    # Never link to a newer scrape at the same URL or a deleted page.
+    pages = (db.query(ScrapedPage).join(JobEvent, JobEvent.page_id == ScrapedPage.id)
+             .filter(JobEvent.job_id == job_id, JobEvent.page_hash == ScrapedPage.content_hash)
+             .order_by(JobEvent.id).limit(20).all())
     return {
-        "job_id": job.id, "url": job.url, "mode": job.mode or "static", "status": job.status,
-        "created_at": job.created_at, "finished_at": job.finished_at, "error": job.error,
+        **job_summary(job),
+        "events": [{"status": e.status, "message": e.message, "created_at": e.created_at,
+                    "progress": e.progress} for e in reversed(events)],
+        "results": [page_summary(page) for page in pages],
     }
 
 
@@ -175,18 +231,7 @@ def list_jobs(
         .all()
     )
     return {
-        "items": [
-            {
-                "job_id": j.id,
-                "url": j.url,
-                "mode": j.mode or "static",
-                "status": j.status,
-                "created_at": j.created_at,
-                "finished_at": j.finished_at,
-                "error": j.error,
-            }
-            for j in jobs
-        ],
+        "items": [job_summary(job) for job in jobs],
         "total": total,
         "skip": skip,
         "limit": limit,
@@ -202,7 +247,7 @@ def get_stats(db: Session = Depends(get_db)):
         .group_by(ScrapeJob.status)
         .all()
     )
-    jobs_by_status = dict.fromkeys(("queued", "running", "retrying", "done", "failed", "skipped"), 0)
+    jobs_by_status = dict.fromkeys(("queued", "running", "retrying", "done", "failed", "skipped", "cancelled"), 0)
     for st, cnt in status_rows:
         if st in jobs_by_status:
             jobs_by_status[st] = cnt
@@ -220,6 +265,13 @@ def get_stats(db: Session = Depends(get_db)):
         "jobs_by_status": jobs_by_status,
         "active_schedules": active_schedules,
         "total_schedules": total_schedules,
+    }
+
+
+def page_summary(page):
+    return {
+        "id": page.id, "url": page.url, "title": page.title, "scraped_at": page.scraped_at,
+        "content_preview": (page.content or "")[:300], "has_extracted_data": bool(page.extracted_data),
     }
 
 
@@ -259,17 +311,7 @@ def list_data(
         .all()
     )
     return {
-        "items": [
-            {
-                "id": p.id,
-                "url": p.url,
-                "title": p.title,
-                "scraped_at": p.scraped_at,
-                "content_preview": p.content[:300] if p.content else "",
-                "has_extracted_data": bool(p.extracted_data),
-            }
-            for p in pages
-        ],
+        "items": [page_summary(page) for page in pages],
         "total": total,
         "skip": skip,
         "limit": limit,
@@ -454,8 +496,9 @@ def service_health():
         with database.engine.connect() as conn:
             conn.exec_driver_sql("SELECT 1")
         services["database"] = "online"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Database health check failed: %r", exc)
+        services["database"] = "offline"
 
     try:
         if not store.r.ping():

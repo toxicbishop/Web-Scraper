@@ -160,13 +160,23 @@ POST /scrape
   }
   returns: { "job_id": 1, "task_id": "...", "status": "queued", "mode": "static" }
 
-GET  /status/{job_id}     queued, running, retrying, done, skipped or failed
+GET  /status/{job_id}     status, progress, execution log and saved page previews
 GET  /jobs                list crawl jobs (?status=done&skip=0&limit=20)
+POST /jobs/{id}/cancel    cancel a queued, running or retrying job
+POST /jobs/{id}/retry     create a new run from the original settings
 GET  /stats               aggregate page, job, and schedule counts
 GET  /data                search/list scraped pages (?q=&domain=&skip=0&limit=20)
 GET  /data/{page_id}      full content and extracted_data of a page
 DELETE /data/{page_id}    delete a scraped page
 ```
+
+### Monitoring a scrape
+
+Open **New scrape** to start a job or expand a row in **Jobs**. The activity panel refreshes every 1.5 seconds during a run. The progress bar tracks worker stages, including scroll and item steps. The execution log shows the latest 200 events. Preview up to 20 saved results and expand them to see the full text, links and extracted fields. Deleted or replaced page versions are excluded.
+
+Cancellation takes effect at the next worker checkpoint. An in-flight network request may finish, and existing results stay saved. Retrying a finished job creates a new job with a `retry_of` reference, leaving the previous run intact. Jobs created before the settings migration have no stored configuration and cannot be retried automatically. Restart the API and workers together when upgrading.
+
+The dashboard requests `?background=true` on scrape and retry so local eager mode can return a job ID before work finishes. These local background tasks run inside the API and require it to stay running. Docker uses the Celery queue.
 
 | Mode | When to use |
 |---|---|
@@ -223,7 +233,10 @@ The dashboard checks services every 30 seconds. The database probe executes a qu
 python -m unittest discover -s server/tests -v
 pnpm run lint
 pnpm run build
+python server/e2e/dashboard.py
 ```
+
+The browser test runs the production build on port 18645 using simulated API responses at desktop and phone widths. Install Chromium with `python -m playwright install chromium` or set `BROWSER_CHANNEL=chrome` to use an installed Chrome browser.
 
 For the integration suite, set `SCRAPER_TEST_DATABASE` and `SCRAPER_TEST_REDIS` to dedicated test PostgreSQL and Redis URLs. Run `python -m unittest discover -s server/integration -v` in a separate process. CI starts both services automatically.
 
@@ -266,7 +279,7 @@ POST /export/s3
 - **Data-quality gate** — results with no title and under 40 characters of content are rejected before dedup or storage; catches silent blocks, captcha redirects, and failed renders
 - **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL. Existing URLs refresh in place, including when content reverts.
 - **Dynamic scheduling** — celery-redbeat stores schedules in Redis; add, enable, disable, or delete without restarting the Beat process (fully manageable via the `/schedules` UI)
-- **CSV and S3 export** — one endpoint streams a CSV directly; another uploads it to any S3-compatible bucket (triggerable via the `/schedules` UI)
+- **Exports** — use `/exports` to download CSV, JSON or Markdown, or upload CSV to Amazon S3. All saved pages are included, regardless of search filters.
 - **Retry logic** — Celery retries failed scrapes up to three times at 10-second intervals. Jobs stay active during retries. No usable pages yields `skipped`. Failed dispatch returns 503 and records a failed job.
 - **JWT auth** — stateless token auth on all data and schedule endpoints
 - **Rate limiting** — configurable delay before each fetch in the fetcher; slowapi on the API (10 req/min on `/scrape`, 30 req/min on `/data`)

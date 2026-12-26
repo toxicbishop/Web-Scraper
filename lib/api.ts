@@ -62,6 +62,18 @@ export interface JobItem {
   created_at: string;
   finished_at: string | null;
   error: string | null;
+  progress: number;
+  retry_of: number | null;
+  can_retry: boolean;
+}
+
+export interface JobDetail extends JobItem {
+  events: { created_at: string; status: string; message: string; progress: number }[];
+  results: PageSummary[];
+}
+
+export function isActive(job: JobItem) {
+  return ["queued", "running", "retrying"].includes(job.status);
 }
 
 export interface PageSummary {
@@ -98,6 +110,7 @@ export interface StatsSummary {
     running: number;
     retrying: number;
     skipped: number;
+    cancelled: number;
     done: number;
     failed: number;
   };
@@ -113,13 +126,21 @@ export interface PaginatedResponse<T> {
 }
 
 export async function triggerScrape(url: string, options: ScrapeOptions = {}) {
-  const { data } = await api.post("/scrape", { url, mode: "static", ...options });
-  return data as { job_id: number; task_id: string; status: string; mode: string };
+  const { data } = await api.post<JobItem>("/scrape?background=true", { url, mode: "static", ...options });
+  return data;
 }
 
 export async function getJobStatus(job_id: number) {
   const { data } = await api.get(`/status/${job_id}`);
-  return data as JobItem;
+  return data as JobDetail;
+}
+
+export async function cancelJob(id: number) {
+  return (await api.post<JobItem>(`/jobs/${id}/cancel`)).data;
+}
+
+export async function retryJob(id: number) {
+  return (await api.post<JobItem>(`/jobs/${id}/retry?background=true`)).data;
 }
 
 export async function listJobs(params: { status?: string; skip?: number; limit?: number } = {}) {
@@ -196,14 +217,15 @@ export async function downloadExport(format: ExportFormat = "csv", full = false)
     params: { format, full },
     responseType: "blob",
   });
-  const url = window.URL.createObjectURL(new Blob([response.data]));
+  const url = window.URL.createObjectURL(response.data);
   const a = document.createElement("a");
   a.href = url;
   a.download = `scraped_pages_${Date.now()}.${format}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.URL.revokeObjectURL(url);
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+  return a.download;
 }
 
 export async function downloadCsv(full = false) {

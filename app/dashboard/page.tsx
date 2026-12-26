@@ -1,143 +1,74 @@
 "use client";
-import { useEffect, useState } from "react";
-import { getErrorMessage, serviceHealth, ServiceHealth, ServiceState, getStats, health, listPages, PageSummary, StatsSummary } from "@/lib/api";
-import { useAuthStore } from "@/lib/store";
-import PageRow from "@/components/PageRow";
-import PipelineTrace from "@/components/PipelineTrace";
 import Link from "next/link";
+import { getStats, health, isActive, listJobs, listPages, serviceHealth } from "@/lib/api";
+import { useAuthStore } from "@/lib/store";
+import { useResource } from "@/lib/useResource";
+import { dateTime, Empty, Header, Icon, IconName, NewScrape, Notice, SignedOut } from "@/components/Console";
+import PageRow from "@/components/PageRow";
+import StatusBadge from "@/components/StatusBadge";
+import PipelineTrace from "@/components/PipelineTrace";
+
+const recentPages = () => listPages({ limit: 5 });
+const recentJobs = () => listJobs({ limit: 5 });
 
 export default function Dashboard() {
-  const { token } = useAuthStore();
-  const [apiStatus, setApiStatus] = useState<ServiceState>("unknown");
-  const [services, setServices] = useState<ServiceHealth | null>(null);
-  const [error, setError] = useState("");
-  const [healthError, setHealthError] = useState("");
-  const [pages, setPages] = useState<PageSummary[]>([]);
-  const [stats, setStats] = useState<StatsSummary | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    async function check() {
-      const [api, deps] = await Promise.allSettled([
-        health(),
-        token ? serviceHealth() : Promise.resolve(null),
-      ]);
-      if (!active) return;
-      setApiStatus(api.status === "fulfilled" && api.value.status === "ok" ? "online" : "offline");
-      setServices(deps.status === "fulfilled" ? deps.value : null);
-      setHealthError(deps.status === "rejected" ? getErrorMessage(deps.reason, "Service checks unavailable.") : "");
-    }
-    void check();
-    const timer = setInterval(check, 30000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [token]);
-
-  useEffect(() => {
-    if (!token) return;
-    let active = true;
-
-    async function fetchRecentPages() {
-      await Promise.resolve();
-      if (!active) return;
-      setLoading(true);
-      setError("");
-      try {
-        const [data, statsData] = await Promise.all([
-          listPages({ skip: 0, limit: 5 }),
-          getStats(),
-        ]);
-        if (active) {
-          setPages(data.items);
-          setStats(statsData);
-        }
-      } catch (err) {
-        if (active) setError(getErrorMessage(err, "Unable to load dashboard data."));
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-
-    void fetchRecentPages();
-    return () => {
-      active = false;
-    };
-  }, [token]);
-
-  const visiblePages = token ? pages : [];
-  const isLoading = Boolean(token) && loading;
-
-  return (
-    <div className="p-8 max-w-4xl">
-      <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
-        <div>
-          <h1 className="mono text-lg" style={{ color: "var(--text-primary)" }}>dashboard</h1>
-          <p className="text-sm mt-1" style={{ color: "var(--text-secondary)" }}>
-            Pipeline status and recent crawl results.
-          </p>
-        </div>
-        <PipelineTrace api={apiStatus} services={token ? services : null} />
+  const signedIn = !!useAuthStore(state => state.token);
+  const api = useResource(health, true, 30000);
+  const services = useResource(serviceHealth, signedIn, 30000);
+  const pages = useResource(recentPages, signedIn, 15000);
+  const jobs = useResource(recentJobs, signedIn, 5000);
+  const stats = useResource(getStats, signedIn, 5000);
+  const totals = stats.value;
+  const counts = totals?.jobs_by_status;
+  const cards: { name: string; value?: number; icon: IconName; href: string; note: string }[] = [
+    { name: "Saved pages", value: totals?.total_pages, icon: "pages", href: "/pages", note: "In collection" },
+    { name: "Total jobs", value: totals?.total_jobs, icon: "jobs", href: "/jobs", note: (counts?.done ?? "—") + " completed" },
+    { name: "Active jobs", value: counts && counts.running + counts.queued + counts.retrying, icon: "pulse",
+      href: "/jobs", note: (counts?.running ?? "—") + " running" },
+    { name: "Schedules", value: totals?.total_schedules, icon: "schedules", href: "/schedules",
+      note: (totals?.active_schedules ?? "—") + " enabled" },
+  ];
+  return <>
+    <Header title="Dashboard" description="Monitor your scraping jobs and saved pages.">
+      {signedIn && <NewScrape />}
+    </Header>
+    {!signedIn ? <SignedOut /> : <>
+      <Notice error={stats.error || services.error} retry={() => { stats.refresh(); services.refresh(); }} />
+      <div className="metrics">
+        {cards.map(card => <Link href={card.href} className="panel metric" key={card.name}>
+          <span className="bar">{card.name}<Icon name={card.icon} size={19} /></span>
+          <strong>{card.value?.toLocaleString() ?? "—"}</strong>
+          <small>{card.note}</small>
+        </Link>)}
       </div>
-
-      {token && (error || healthError) && (
-        <p role="alert" className="mono text-xs mb-4" style={{ color: "var(--danger)" }}>{error || healthError}</p>
-      )}
-
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8">
-        {[
-          { label: "pages scraped", value: token && stats ? String(stats.total_pages) : "—" },
-          {
-            label: "jobs",
-            value: token && stats ? `${stats.total_jobs} (${stats.jobs_by_status.queued + stats.jobs_by_status.running + stats.jobs_by_status.retrying} active)` : "—",
-          },
-          {
-            label: "schedules",
-            value: token && stats ? `${stats.active_schedules}/${stats.total_schedules}` : "—",
-          },
-          { label: "api", value: apiStatus, color: apiStatus === "online" ? "var(--success)" : "var(--text-secondary)" },
-        ].map((m) => (
-          <div key={m.label} className="border rounded-md p-4" style={{ borderColor: "var(--border)", background: "var(--panel)" }}>
-            <p className="mono text-[11px] uppercase tracking-wider mb-1.5" style={{ color: "var(--text-muted)" }}>
-              {m.label}
-            </p>
-            <p className="mono text-lg" style={{ color: m.color ?? "var(--text-primary)" }}>
-              {m.value}
-            </p>
+      <PipelineTrace api={api.error ? "offline" : api.value?.status === "ok" ? "online" : "unknown"}
+        services={services.error ? undefined : services.value} />
+      <div className="dashboard-grid">
+        <section className="panel">
+          <div className="panel-head bar">
+            <h2>Recent jobs</h2>
+            <Link className="inline link" href="/jobs">All jobs <Icon name="arrow" size={15} /></Link>
           </div>
-        ))}
+          <Notice error={jobs.error} retry={jobs.refresh} />
+          {jobs.value?.items.map(job => <Link className="recent-job" key={job.job_id} href={"/jobs?job=" + job.job_id}>
+            <span className="grow">
+              <strong className="truncate">{job.url.replace(/^https?:\/\//, "")}</strong>
+              <span className="metadata">#{job.job_id} · {isActive(job) ? job.progress + "%" : dateTime(job.created_at)}</span>
+            </span>
+            <StatusBadge status={job.status} />
+          </Link>)}
+          {jobs.value?.total === 0 && <Empty>No jobs yet. <Link href="/scrape" className="link">Start a scrape</Link></Empty>}
+        </section>
+        <section className="panel">
+          <div className="panel-head bar">
+            <h2>Recent pages</h2>
+            <Link className="inline link" href="/pages">All pages <Icon name="arrow" size={15} /></Link>
+          </div>
+          <Notice error={pages.error} retry={pages.refresh} />
+          {pages.value?.items.map(page => <PageRow key={page.id} {...page} />)}
+          {pages.value?.total === 0 && <Empty>Saved results will appear here.</Empty>}
+        </section>
       </div>
-
-      <div className="flex items-center justify-between mb-3">
-        <p className="mono text-[11px] uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-          recent pages
-        </p>
-        <Link href="/pages" className="mono text-[11px]" style={{ color: "var(--info)" }}>
-          view all →
-        </Link>
-      </div>
-
-      {!token && (
-        <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
-          Sign in from <Link href="/auth" className="mono" style={{ color: "var(--info)" }}>/auth</Link> to see data.
-        </div>
-      )}
-
-      {isLoading && (
-        <p className="mono text-[13px] p-6 text-center" style={{ color: "var(--text-muted)" }}>loading…</p>
-      )}
-
-      {token && !error && !isLoading && visiblePages.length === 0 && (
-        <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
-          No pages scraped yet. Queue one from <Link href="/scrape" className="mono" style={{ color: "var(--info)" }}>/scrape</Link>.
-        </div>
-      )}
-
-      <div className="flex flex-col gap-2">
-        {visiblePages.map((p) => <PageRow key={p.id} {...p} />)}
-      </div>
-    </div>
-  );
+    </>}
+  </>;
 }
