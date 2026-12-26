@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "backend": "python -m uvicorn --app-dir server --env-file server/.env api.main:app --reload",
+    "backend": "python server/run_backend.py",
     "demo": "concurrently -n \"api,web\" -c \"cyan,magenta\" \"pnpm run backend\" \"pnpm run dev\"",
     "build": "next build",
     "start": "next start",

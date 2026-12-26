@@ -1,5 +1,6 @@
 "use client";
 
+import axios from "axios";
 import { useCallback, useEffect, useState } from "react";
 import { getErrorMessage } from "./api";
 
@@ -25,6 +26,7 @@ export function useResource<T>(
       } catch (err) {
         if (!active) return;
         setState(prev => ({ ...prev, error: getErrorMessage(err, "Unable to load data. Please try again.") }));
+        if (axios.isAxiosError(err) && err.response?.status === 401) return;
       }
       if (interval) timer = setTimeout(update, interval);
     }
