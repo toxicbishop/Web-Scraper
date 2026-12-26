@@ -286,6 +286,17 @@ POST /export/s3
 - **Incremental scraping** — `last_seen_at` updated on re-visits; content updated in place, not duplicated
 - **Docker Compose** — after configuring credentials, `docker compose up --build` starts all six services
 
+## Deployment & Export Workflows (AWS)
+
+Pre-made GitHub Actions workflows are included under `.github/workflows/` (manual dispatch by default so they do not fail before secrets are configured):
+
+| Workflow | File | Purpose | Required Secrets |
+|---|---|---|---|
+| Deploy to EC2 | `.github/workflows/deploy-ec2.yml` | Pulls the chosen branch over SSH and runs `docker compose up -d --build --wait` on EC2 (with optional `deploy_frontend=false` when hosting the frontend on Vercel) | `EC2_HOST`, `EC2_SSH_KEY` (optional: `EC2_KNOWN_HOSTS`; vars: `EC2_USER`, `EC2_PORT`, `EC2_APP_DIR`) |
+| Export to S3 Bucket | `.github/workflows/s3-export.yml` | Authenticates against `POST /api/token`, triggers `POST /api/export/s3`, and optionally verifies the uploaded object in S3 via AWS OIDC | `API_URL`, `AUTH_USERNAME`, `AUTH_PASSWORD` (optional vars: `S3_BUCKET`, `S3_KEY_PREFIX`, `AWS_REGION`; secret: `AWS_ROLE_TO_ASSUME`) |
+
+Both workflows contain commented-out `push` / `schedule` triggers you can uncomment once repository secrets are set.
+
 ## Environment Variables
 
 | Variable | Required | Description |

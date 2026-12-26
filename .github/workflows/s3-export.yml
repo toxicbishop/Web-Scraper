@@ -1,0 +1,138 @@
+name: Export to S3 Bucket
+
+# Pre-made workflow for exporting scraped pages to an Amazon S3 bucket via the API
+# (`POST /api/export/s3`), and optionally verifying bucket access via AWS credentials.
+#
+# Required repository secrets (for API export):
+#   API_URL          Base API URL including /api (e.g. https://api.example.com/api)
+#   AUTH_USERNAME    API login username
+#   AUTH_PASSWORD    API login password
+#
+# Optional repository variables:
+#   S3_BUCKET        Default bucket name (falls back to S3_BUCKET configured on the API server)
+#   S3_KEY_PREFIX    Default object key prefix (default: scraper-exports)
+#
+# Optional repository secrets (only for the `verify-bucket` job):
+#   AWS_ROLE_TO_ASSUME  IAM role ARN for GitHub OIDC (recommended over static keys)
+#   AWS_REGION          AWS region (default: us-east-1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bucket:
+        description: "S3 bucket override (leave blank to use S3_BUCKET variable or server default)"
+        required: false
+        default: ""
+        type: string
+      key_prefix:
+        description: "S3 object key prefix"
+        required: false
+        default: "scraper-exports"
+        type: string
+      verify_bucket:
+        description: "Also check the S3 bucket directly via AWS OIDC after exporting"
+        required: false
+        default: false
+        type: boolean
+  # Uncomment to run a daily export at 02:00 UTC once secrets are configured:
+  # schedule:
+  #   - cron: "0 2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s3-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    name: Trigger S3 CSV export via API
+    runs-on: ubuntu-latest
+    outputs:
+      bucket: ${{ steps.run-export.outputs.bucket }}
+      key: ${{ steps.run-export.outputs.key }}
+    steps:
+      - name: Validate configuration
+        env:
+          API_URL: ${{ secrets.API_URL }}
+          AUTH_USERNAME: ${{ secrets.AUTH_USERNAME }}
+          AUTH_PASSWORD: ${{ secrets.AUTH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$API_URL" ] || [ -z "$AUTH_USERNAME" ] || [ -z "$AUTH_PASSWORD" ]; then
+            echo "::error::Missing API_URL, AUTH_USERNAME, or AUTH_PASSWORD repository secrets."
+            exit 1
+          fi
+
+      - name: Authenticate and export CSV to S3
+        id: run-export
+        env:
+          API_URL: ${{ secrets.API_URL }}
+          AUTH_USERNAME: ${{ secrets.AUTH_USERNAME }}
+          AUTH_PASSWORD: ${{ secrets.AUTH_PASSWORD }}
+          BUCKET: ${{ inputs.bucket || vars.S3_BUCKET || '' }}
+          KEY_PREFIX: ${{ inputs.key_prefix || vars.S3_KEY_PREFIX || 'scraper-exports' }}
+        run: |
+          set -euo pipefail
+          BASE_URL="${API_URL%/}"
+
+          TOKEN_BODY="$(jq -n --arg u "$AUTH_USERNAME" --arg p "$AUTH_PASSWORD" '{username: $u, password: $p}')"
+          TOKEN_RESPONSE="$(curl -fsS -X POST "${BASE_URL}/token" \
+            -H "Content-Type: application/json" \
+            -d "$TOKEN_BODY")"
+          ACCESS_TOKEN="$(printf '%s' "$TOKEN_RESPONSE" | jq -r '.access_token')"
+          if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
+            echo "::error::Failed to obtain access token from API."
+            exit 1
+          fi
+
+          if [ -n "$BUCKET" ]; then
+            EXPORT_BODY="$(jq -n --arg b "$BUCKET" --arg k "$KEY_PREFIX" '{bucket: $b, key_prefix: $k}')"
+          else
+            EXPORT_BODY="$(jq -n --arg k "$KEY_PREFIX" '{key_prefix: $k}')"
+          fi
+
+          EXPORT_RESPONSE="$(curl -fsS -X POST "${BASE_URL}/export/s3" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$EXPORT_BODY")"
+
+          OUT_BUCKET="$(printf '%s' "$EXPORT_RESPONSE" | jq -r '.bucket')"
+          OUT_KEY="$(printf '%s' "$EXPORT_RESPONSE" | jq -r '.key')"
+          OUT_URL="$(printf '%s' "$EXPORT_RESPONSE" | jq -r '.url')"
+
+          echo "bucket=${OUT_BUCKET}" >> "$GITHUB_OUTPUT"
+          echo "key=${OUT_KEY}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### S3 Export Complete"
+            echo "- **Bucket**: \`${OUT_BUCKET}\`"
+            echo "- **Key**: \`${OUT_KEY}\`"
+            echo "- **URL**: ${OUT_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-bucket:
+    name: Verify exported object in S3 (OIDC)
+    needs: export
+    if: inputs.verify_bucket == true
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Confirm exported CSV exists in S3
+        env:
+          OUT_BUCKET: ${{ needs.export.outputs.bucket }}
+          OUT_KEY: ${{ needs.export.outputs.key }}
+        run: |
+          set -euo pipefail
+          aws s3api head-object --bucket "$OUT_BUCKET" --key "$OUT_KEY" \
+            --query '{ContentLength: ContentLength, ContentType: ContentType, LastModified: LastModified}' \
+            --output table

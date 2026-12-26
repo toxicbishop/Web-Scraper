@@ -1,0 +1,150 @@
+name: Deploy to EC2
+
+# Pre-made deployment workflow for running the Docker Compose stack on an AWS EC2 instance.
+#
+# Required repository secrets:
+#   EC2_HOST         Public IP or hostname of the EC2 instance
+#   EC2_SSH_KEY      Private SSH key (PEM) authorized for EC2_USER
+#
+# Optional repository variables (or secrets):
+#   EC2_USER         SSH username (default: ubuntu)
+#   EC2_PORT         SSH port (default: 22)
+#   EC2_APP_DIR      Path to the cloned repo on the EC2 host (default: /opt/web-scraper)
+#   EC2_KNOWN_HOSTS  Output of `ssh-keyscan -H <host>` to pin host key verification
+#
+# Prerequisites on the EC2 instance:
+#   - Docker Engine + Docker Compose plugin (v2.30+ for raw env_file support)
+#   - Repository cloned at EC2_APP_DIR with server/.env configured
+#   - IAM instance profile or AWS_* env vars in server/.env if using S3 export
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git branch to deploy"
+        required: false
+        default: "master"
+        type: string
+      deploy_frontend:
+        description: "Also rebuild and start the frontend container (disable if hosted on Vercel)"
+        required: false
+        default: true
+        type: boolean
+  # Uncomment to deploy automatically on every push to master once secrets are configured:
+  # push:
+  #   branches: ["master"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ec2
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Docker Compose stack to EC2
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate configuration
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "::error::Missing EC2_HOST or EC2_SSH_KEY repository secrets."
+            exit 1
+          fi
+
+      - name: Deploy over SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_USER: ${{ vars.EC2_USER || 'ubuntu' }}
+          EC2_PORT: ${{ vars.EC2_PORT || '22' }}
+          EC2_APP_DIR: ${{ vars.EC2_APP_DIR || '/opt/web-scraper' }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          DEPLOY_REF: ${{ inputs.ref || 'master' }}
+          DEPLOY_FRONTEND: ${{ inputs.deploy_frontend != false && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$EC2_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::EC2_PORT must be numeric."
+            exit 1
+          fi
+
+          if ! [[ "$DEPLOY_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DEPLOY_REF contains unsupported characters."
+            exit 1
+          fi
+
+          SSH_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          chmod 700 "$SSH_DIR"
+
+          KEY_FILE="$SSH_DIR/id_ec2"
+          KNOWN_HOSTS_FILE="$SSH_DIR/known_hosts"
+          printf '%s\n' "$EC2_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          if [ -n "$EC2_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$EC2_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
+          else
+            echo "::warning::EC2_KNOWN_HOSTS is not set; scanning host key dynamically. Set EC2_KNOWN_HOSTS to pin it."
+            ssh-keyscan -p "$EC2_PORT" -H "$EC2_HOST" > "$KNOWN_HOSTS_FILE"
+          fi
+          chmod 600 "$KNOWN_HOSTS_FILE"
+
+          if [ "$DEPLOY_FRONTEND" = "true" ]; then
+            SERVICES=""
+          else
+            SERVICES="postgres redis api worker beat"
+          fi
+
+          ssh \
+            -i "$KEY_FILE" \
+            -p "$EC2_PORT" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
+            "${EC2_USER}@${EC2_HOST}" \
+            bash -s -- "$EC2_APP_DIR" "$DEPLOY_REF" "$SERVICES" <<'EOF'
+          set -euo pipefail
+          APP_DIR="$1"
+          DEPLOY_REF="$2"
+          SERVICES="$3"
+
+          cd "$APP_DIR"
+
+          if [ ! -f server/.env ]; then
+            echo "ERROR: $APP_DIR/server/.env is missing. Copy server/.env.example and configure secrets first." >&2
+            exit 1
+          fi
+
+          git fetch --all --prune
+          git checkout "$DEPLOY_REF"
+          git pull --ff-only origin "$DEPLOY_REF"
+
+          if [ -n "$SERVICES" ]; then
+            # shellcheck disable=SC2086
+            docker compose up -d --build --wait $SERVICES
+          else
+            docker compose up -d --build --wait
+          fi
+
+          docker compose ps
+          docker image prune -f
+          EOF
+
+      - name: Write deployment summary
+        env:
+          DEPLOY_REF: ${{ inputs.ref || 'master' }}
+          DEPLOY_FRONTEND: ${{ inputs.deploy_frontend != false && 'true' || 'false' }}
+        run: |
+          {
+            echo "### EC2 Deployment Complete"
+            echo "- **Ref**: \`$DEPLOY_REF\`"
+            echo "- **Frontend container included**: \`$DEPLOY_FRONTEND\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -341,6 +341,11 @@ def delete_page(page_id: int, db: Session = Depends(get_db)):
     page = db.query(ScrapedPage).filter_by(id=page_id).first()
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
+    # Detach historical job events so reused primary keys never resurface a different page.
+    db.query(JobEvent).filter_by(page_id=page_id).update(
+        {JobEvent.page_id: None, JobEvent.page_hash: None},
+        synchronize_session=False,
+    )
     db.delete(page)
     db.commit()
     return {"id": page_id, "status": "deleted"}
