@@ -1,0 +1,10 @@
+**/.env*
+**/*.db
+**/*.sqlite*
+**/.venv
+**/__pycache__
+**/node_modules
+**/.next
+*.tsbuildinfo
+.git
+server

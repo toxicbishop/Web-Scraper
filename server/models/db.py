@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 import os
@@ -16,8 +16,13 @@ elif DATABASE_URL.startswith("postgresql://"):
 if DATABASE_URL.startswith("sqlite"):
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 else:
-    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_timeout=3, connect_args={"connect_timeout": 3})
 SessionLocal = sessionmaker(bind=engine)
+
+
+def utcnow():
+    """Existing SQLite and PostgreSQL columns store UTC without an offset."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -34,8 +39,8 @@ class ScrapedPage(Base):
     content_hash = Column(String(64), index=True)
     extracted_data = Column(Text, nullable=True)
     status = Column(String, default="pending")
-    scraped_at = Column(DateTime, default=datetime.utcnow)
-    last_seen_at = Column(DateTime, default=datetime.utcnow)
+    scraped_at = Column(DateTime, default=utcnow)
+    last_seen_at = Column(DateTime, default=utcnow)
 
 
 class ScrapeJob(Base):
@@ -46,7 +51,7 @@ class ScrapeJob(Base):
     url = Column(String, nullable=False)
     mode = Column(String, default="static")
     status = Column(String, default="queued")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     error = Column(Text, nullable=True)
 
@@ -79,7 +84,7 @@ class ScheduledScrape(Base):
     selectors_json = Column(Text, nullable=True)
 
     enabled = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     last_triggered_at = Column(DateTime, nullable=True)
 
 

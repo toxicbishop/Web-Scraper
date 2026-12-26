@@ -1,26 +1,31 @@
-const hops = ["client", "api", "worker", "db"];
+import type { ServiceHealth, ServiceState } from "@/lib/api";
 
-export default function PipelineTrace({ online }: { online: boolean }) {
+const colors: Record<ServiceState, string> = {
+  online: "var(--success)",
+  offline: "var(--danger)",
+  unknown: "var(--text-muted)",
+  inline: "var(--info)",
+};
+
+export default function PipelineTrace({ api, services }: {
+  api: ServiceState;
+  services: ServiceHealth | null;
+}) {
+  const checks: Record<string, ServiceState> = {
+    api,
+    redis: services?.redis ?? "unknown",
+    worker: services?.worker ?? "unknown",
+    beat: services?.beat ?? "unknown",
+    db: services?.database ?? "unknown",
+  };
   return (
-    <div className="flex items-center gap-2">
-      {hops.map((hop, i) => (
-        <div key={hop} className="flex items-center gap-2">
-          <div className="flex items-center gap-1.5">
-            <span
-              className="w-1.5 h-1.5 rounded-full"
-              style={{ background: online ? "var(--success)" : "var(--danger)" }}
-            />
-            <span className="mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              {hop}
-            </span>
-          </div>
-          {i < hops.length - 1 && (
-            <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-              →
-            </span>
-          )}
-        </div>
+    <ul aria-label="Service health" className="flex flex-wrap gap-x-4 gap-y-2">
+      {Object.entries(checks).map(([service, state]) => (
+        <li key={service} className="mono flex items-center gap-1.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          <span className="w-1.5 h-1.5 rounded-full" style={{ background: colors[state] }} />
+          {service} {state}
+        </li>
       ))}
-    </div>
+    </ul>
   );
 }

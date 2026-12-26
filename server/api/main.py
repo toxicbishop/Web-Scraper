@@ -1,4 +1,5 @@
 import json
+from contextlib import asynccontextmanager
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -18,8 +19,11 @@ from starlette.requests import Request
 
 from api.auth import load_secret_key, verify_configured_credentials
 from models.db import init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
-from workers.tasks import scrape_url
-from scheduler.manager import upsert_beat_entry, remove_beat_entry
+from workers.tasks import dispatch_scrape, DispatchError, app as celery_app
+from models import db as database
+from pipeline import store
+from redbeat.schedulers import ensure_conf
+from scheduler.manager import upsert_beat_entry, remove_beat_entry, schedule_cron
 from pipeline.export import pages_to_csv, pages_to_json, pages_to_markdown, upload_csv_to_s3
 from scraper.security import validate_public_http_url
 from sqlalchemy import func, or_
@@ -29,8 +33,15 @@ SECRET_KEY = load_secret_key()
 ALGORITHM = "HS256"
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
 
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    yield
+
+
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
+    lifespan=lifespan,
     title="Portfolio Scraper API",
     version="1.0.0",
     docs_url="/api/docs",
@@ -64,11 +75,6 @@ app.add_middleware(
 )
 
 router = APIRouter()
-
-
-@app.on_event("startup")
-def startup():
-    init_db()
 
 
 class TokenRequest(BaseModel):
@@ -112,34 +118,29 @@ class ScrapeRequest(BaseModel):
     selectors: Optional[dict[str, str]] = None
 
 
-@router.post("/scrape", dependencies=[Depends(require_auth)])
-@limiter.limit("10/minute")
-def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
+def validate_scrape(body: ScrapeRequest):
     try:
         target_url = validate_public_http_url(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
     if body.mode not in ("static", "playwright", "scroll", "click_through"):
         raise HTTPException(status_code=400, detail="Invalid mode")
-    if body.mode == "click_through" and not body.item_selector:
+    if body.mode == "click_through" and not (body.item_selector or "").strip():
         raise HTTPException(status_code=400, detail="item_selector is required for click_through mode")
+    if body.max_items < 1 or body.max_scrolls < 1:
+        raise HTTPException(status_code=400, detail="max_items and max_scrolls must be positive")
+    return target_url
 
-    job = ScrapeJob(url=target_url, mode=body.mode, status="queued")
-    db.add(job)
-    db.commit()
-    db.refresh(job)
 
-    task = scrape_url.delay(
-        target_url, job_id=job.id, mode=body.mode, feed_selector=body.feed_selector,
-        max_scrolls=body.max_scrolls, item_selector=body.item_selector,
-        detail_wait_selector=body.detail_wait_selector, max_items=body.max_items,
-        selectors=body.selectors,
-    )
-    job.celery_task_id = task.id
-    db.commit()
-
-    return {"job_id": job.id, "task_id": task.id, "status": "queued", "mode": body.mode}
+@router.post("/scrape", dependencies=[Depends(require_auth)])
+@limiter.limit("10/minute")
+def trigger_scrape(request: Request, body: ScrapeRequest, db: Session = Depends(get_db)):
+    url = validate_scrape(body)
+    try:
+        job = dispatch_scrape(db, url, **body.model_dump(exclude={"url"}))
+    except DispatchError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"job_id": job.id, "task_id": job.celery_task_id, "status": job.status, "mode": job.mode}
 
 
 @router.get("/status/{job_id}", dependencies=[Depends(require_auth)])
@@ -201,7 +202,7 @@ def get_stats(db: Session = Depends(get_db)):
         .group_by(ScrapeJob.status)
         .all()
     )
-    jobs_by_status = {"queued": 0, "running": 0, "done": 0, "failed": 0}
+    jobs_by_status = dict.fromkeys(("queued", "running", "retrying", "done", "failed", "skipped"), 0)
     for st, cnt in status_rows:
         if st in jobs_by_status:
             jobs_by_status[st] = cnt
@@ -305,43 +306,43 @@ def delete_page(page_id: int, db: Session = Depends(get_db)):
 
 # ── Scheduling ──────────────────────────────────────────────────────────────────
 
-class ScheduleRequest(BaseModel):
-    url: str
-    mode: str = "static"
+class ScheduleRequest(ScrapeRequest):
     minute: str = "*"
     hour: str = "*"
     day_of_week: str = "*"
     day_of_month: str = "*"
     month_of_year: str = "*"
-    feed_selector: str = "body"
-    item_selector: Optional[str] = None
-    detail_wait_selector: str = "h1"
-    max_scrolls: int = 10
-    max_items: int = 10
-    selectors: Optional[dict[str, str]] = None
+
+
+def sync_schedule(db, schedule, *, remove=False):
+    if not remove:
+        try:
+            schedule_cron(schedule)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Flush for a generated ID and check SQL constraints before touching Redis.
+    db.flush()
+    try:
+        if remove:
+            remove_beat_entry(schedule.id)
+        else:
+            upsert_beat_entry(schedule)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Could not update the scheduler. Try again.") from exc
+    db.commit()
 
 
 @router.post("/schedules", dependencies=[Depends(require_auth)])
 def create_schedule(body: ScheduleRequest, db: Session = Depends(get_db)):
-    try:
-        target_url = validate_public_http_url(body.url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    if body.mode not in ("static", "playwright", "scroll", "click_through"):
-        raise HTTPException(status_code=400, detail="Invalid mode")
-
+    target_url = validate_scrape(body)
     data = body.model_dump()
     selectors = data.pop("selectors", None)
     data["url"] = target_url
     data["selectors_json"] = json.dumps(selectors) if selectors else None
     schedule = ScheduledScrape(**data)
     db.add(schedule)
-    db.commit()
-    db.refresh(schedule)
-
-    upsert_beat_entry(schedule)  # registers with live RedBeat scheduler
-
+    sync_schedule(db, schedule)
     return {"id": schedule.id, "status": "scheduled"}
 
 
@@ -365,13 +366,7 @@ def toggle_schedule(schedule_id: int, enabled: bool, db: Session = Depends(get_d
         raise HTTPException(status_code=404, detail="Schedule not found")
 
     schedule.enabled = enabled
-    db.commit()
-
-    if enabled:
-        upsert_beat_entry(schedule)
-    else:
-        remove_beat_entry(schedule_id)  # disabling removes the live entry so it stops firing
-
+    sync_schedule(db, schedule, remove=not enabled)
     return {"id": schedule_id, "enabled": enabled}
 
 
@@ -381,9 +376,8 @@ def delete_schedule(schedule_id: int, db: Session = Depends(get_db)):
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
 
-    remove_beat_entry(schedule_id)
     db.delete(schedule)
-    db.commit()
+    sync_schedule(db, schedule, remove=True)
     return {"id": schedule_id, "status": "deleted"}
 
 
@@ -395,23 +389,22 @@ def export_data(format: str = "csv", full: bool = False):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     if fmt == "csv":
-        buffer = pages_to_csv(full=full)
         return StreamingResponse(
-            iter([buffer.getvalue()]),
+            pages_to_csv(full=full),
             media_type="text/csv",
             headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.csv"},
         )
     if fmt == "json":
         payload = pages_to_json()
         return StreamingResponse(
-            iter([payload]),
+            payload,
             media_type="application/json",
             headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.json"},
         )
     if fmt in ("md", "markdown"):
         payload = pages_to_markdown()
         return StreamingResponse(
-            iter([payload]),
+            payload,
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f"attachment; filename=scraped_pages_{stamp}.md"},
         )
@@ -450,6 +443,39 @@ def root_health():
 @router.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@router.get("/health/services", dependencies=[Depends(require_auth)])
+def service_health():
+    services = {"database": "offline", "redis": "offline", "worker": "unknown", "beat": "unknown"}
+    if celery_app.conf.task_always_eager:
+        services["worker"] = "inline"
+    try:
+        with database.engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        services["database"] = "online"
+    except Exception:
+        pass
+
+    try:
+        if not store.r.ping():
+            return services
+        services["redis"] = "online"
+        # RedBeat renews this expiring lock while the scheduler is running.
+        lock_key = ensure_conf(celery_app).lock_key
+        services["beat"] = "online" if store.r.ttl(lock_key) > 0 else "offline"
+    except Exception:
+        return services
+
+    if services["worker"] != "inline":
+        try:
+            replies = celery_app.control.ping(timeout=1)
+            services["worker"] = "online" if any(
+                result.get("ok") == "pong" for reply in replies for result in reply.values()
+            ) else "offline"
+        except Exception:
+            services["worker"] = "offline"
+    return services
 
 
 app.include_router(router, prefix="/api")

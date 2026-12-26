@@ -12,13 +12,33 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+export function getErrorMessage(error: unknown, fallback: string) {
+  if (axios.isAxiosError(error)) {
+    if (error.response?.status === 401 && error.config?.url !== "/token") {
+      return "Session expired. Sign in again from /auth.";
+    }
+    const detail = error.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (!error.response) return "Cannot reach the API. Check your connection and retry.";
+  }
+  return fallback;
+}
+
+export type ServiceState = "online" | "offline" | "unknown" | "inline";
+export type ServiceHealth = Record<"database" | "redis" | "worker" | "beat", ServiceState>;
+
+export async function serviceHealth() {
+  const { data } = await api.get<ServiceHealth>("/health/services", { timeout: 10000 });
+  return data;
+}
+
 export async function login(username: string, password: string) {
   const { data } = await api.post("/token", { username, password });
   return data.access_token as string;
 }
 
 export async function health() {
-  const { data } = await api.get("/health");
+  const { data } = await api.get("/health", { timeout: 5000 });
   return data as { status: string };
 }
 
@@ -76,6 +96,8 @@ export interface StatsSummary {
   jobs_by_status: {
     queued: number;
     running: number;
+    retrying: number;
+    skipped: number;
     done: number;
     failed: number;
   };

@@ -1,11 +1,11 @@
 import json
 import os
 from celery import Celery
-from datetime import datetime
+from celery.exceptions import Retry
 from dotenv import load_dotenv
 
 load_dotenv()
-from models.db import SessionLocal, ScrapeJob, ScheduledScrape
+from models.db import SessionLocal, ScrapeJob, ScheduledScrape, utcnow
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CELERY_ALWAYS_EAGER = os.getenv("CELERY_ALWAYS_EAGER", "false").lower() in ("true", "1", "yes")
@@ -13,12 +13,20 @@ CELERY_ALWAYS_EAGER = os.getenv("CELERY_ALWAYS_EAGER", "false").lower() in ("tru
 app = Celery(
     "scraper",
     broker=REDIS_URL,
-    backend=REDIS_URL,
+    backend="cache+memory://" if CELERY_ALWAYS_EAGER else REDIS_URL,
 )
 
 app.conf.update(
     task_always_eager=CELERY_ALWAYS_EAGER,
-    task_eager_propagates=CELERY_ALWAYS_EAGER,
+    task_eager_propagates=False,
+    # SQL owns job state. Subscribing to a Redis result before publishing
+    # would block the API on a second retry loop during a broker outage.
+    task_ignore_result=True,
+    broker_transport_options={"socket_connect_timeout": 2, "socket_timeout": 3, "max_retries": 1},
+    task_publish_retry_policy={"max_retries": 1, "interval_start": 0.2},
+    redbeat_redis_options={"socket_connect_timeout": 2, "socket_timeout": 3},
+    beat_max_loop_interval=5,
+    redbeat_lock_timeout=30,
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],
@@ -33,6 +41,41 @@ app.conf.update(
     beat_scheduler="redbeat.RedBeatScheduler",
     redbeat_key_prefix="scraper:redbeat:",
 )
+
+
+class DispatchError(RuntimeError):
+    pass
+
+
+def dispatch_scrape(db, url, mode, **options):
+    job = ScrapeJob(url=url, mode=mode, status="queued")
+    db.add(job)
+    db.commit()  # Workers need to see this row before dispatch.
+    try:
+        task = scrape_url.delay(url, job_id=job.id, mode=mode, **options)
+    except Exception as exc:
+        db.rollback()
+        job.status = "failed"
+        job.finished_at = utcnow()
+        job.error = "Could not submit the scrape to the queue."
+        db.commit()
+        raise DispatchError(job.error) from exc
+
+    job.celery_task_id = task.id
+    db.commit()
+    db.refresh(job)  # Inline execution may already be finished.
+    return job
+
+
+def set_job_state(job_id, status, error=None):
+    if job_id is None:
+        return
+    with SessionLocal.begin() as db:
+        job = db.get(ScrapeJob, job_id)
+        if job:
+            job.status = status
+            job.error = error
+            job.finished_at = utcnow() if status in ("done", "failed", "skipped") else None
 
 
 @app.task(bind=True, max_retries=3, default_retry_delay=10)
@@ -56,15 +99,8 @@ def scrape_url(
     )
     from pipeline.store import save_page
 
-    db = SessionLocal()
-
     try:
-        if job_id:
-            job = db.query(ScrapeJob).filter_by(id=job_id).first()
-            if job:
-                job.status = "running"
-                db.commit()
-
+        set_job_state(job_id, "running")
         saved_count = 0
 
         if mode == "playwright":
@@ -99,28 +135,23 @@ def scrape_url(
             page = save_page(data)
             saved_count = 1 if page else 0
 
-        if job_id:
-            job = db.query(ScrapeJob).filter_by(id=job_id).first()
-            if job:
-                job.status = "done"
-                job.finished_at = datetime.utcnow()
-                db.commit()
-
-        return {"status": "ok", "url": url, "mode": mode, "saved": saved_count}
-
+        if saved_count:
+            set_job_state(job_id, "done")
+        else:
+            set_job_state(job_id, "skipped", "No pages saved. Results were empty, low quality or duplicates.")
+        return {"status": "ok" if saved_count else "skipped", "url": url, "mode": mode, "saved": saved_count}
     except Exception as exc:
-        if job_id:
-            job = db.query(ScrapeJob).filter_by(id=job_id).first()
-            if job:
-                job.status = "failed"
-                job.error = str(exc)
-                job.finished_at = datetime.utcnow()
-                db.commit()
-
-        raise self.retry(exc=exc)
-
-    finally:
-        db.close()
+        if self.request.retries >= self.max_retries:
+            set_job_state(job_id, "failed", str(exc))
+            raise
+        set_job_state(job_id, "retrying", str(exc))
+        try:
+            raise self.retry(exc=exc)
+        except Retry:
+            raise
+        except Exception as retry_error:
+            set_job_state(job_id, "failed", f"Retry failed: {retry_error}")
+            raise
 
 
 @app.task
@@ -136,19 +167,9 @@ def run_scheduled_scrape(schedule_id: int):
         if not schedule or not schedule.enabled:
             return {"status": "skipped", "reason": "schedule missing or disabled"}
 
-        job = ScrapeJob(url=schedule.url, mode=schedule.mode, status="queued")
-        db.add(job)
-        db.commit()
-        db.refresh(job)
-
-        schedule.last_triggered_at = datetime.utcnow()
-        db.commit()
-
         selectors = json.loads(schedule.selectors_json) if schedule.selectors_json else None
-        scrape_url.delay(
-            schedule.url,
-            job_id=job.id,
-            mode=schedule.mode,
+        job = dispatch_scrape(
+            db, schedule.url, schedule.mode,
             feed_selector=schedule.feed_selector,
             max_scrolls=schedule.max_scrolls,
             item_selector=schedule.item_selector,
@@ -156,6 +177,8 @@ def run_scheduled_scrape(schedule_id: int):
             max_items=schedule.max_items,
             selectors=selectors,
         )
+        schedule.last_triggered_at = utcnow()
+        db.commit()
         return {"status": "ok", "schedule_id": schedule_id, "job_id": job.id}
     finally:
         db.close()

@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import {
+  getErrorMessage,
   createSchedule, listSchedules, toggleSchedule, deleteSchedule,
   downloadExport, exportToS3, ExportFormat, Schedule, ScrapeMode,
 } from "@/lib/api";
@@ -8,21 +9,6 @@ import { useAuthStore } from "@/lib/store";
 import Link from "next/link";
 
 const modes: ScrapeMode[] = ["static", "playwright", "scroll", "click_through"];
-
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (typeof err === "object" && err !== null) {
-    const maybeAxios = err as {
-      response?: { data?: { detail?: unknown } };
-      message?: unknown;
-    };
-    const detail = maybeAxios.response?.data?.detail;
-    if (typeof detail === "string" && detail.trim()) return detail;
-    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
-      return maybeAxios.message;
-    }
-  }
-  return fallback;
-}
 
 export default function SchedulesPage() {
   const { token } = useAuthStore();
@@ -43,8 +29,9 @@ export default function SchedulesPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError("");
     try { setSchedules(await listSchedules()); }
-    catch { /* ignore */ }
+    catch (err) { setError(getErrorMessage(err, "Unable to load schedules.")); }
     finally { setLoading(false); }
   }, []);
 
@@ -83,13 +70,21 @@ export default function SchedulesPage() {
   }
 
   async function handleToggle(s: Schedule) {
-    await toggleSchedule(s.id, !s.enabled);
-    await load();
+    try {
+      await toggleSchedule(s.id, !s.enabled);
+      await load();
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to change schedule."));
+    }
   }
 
   async function handleDelete(id: number) {
-    await deleteSchedule(id);
-    await load();
+    try {
+      await deleteSchedule(id);
+      await load();
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to delete schedule."));
+    }
   }
 
   async function handleExport(format: ExportFormat, full = false) {
@@ -204,7 +199,7 @@ export default function SchedulesPage() {
           e.g. minute=*/15 → every 15 minutes · hour=9,17 day_of_week=1-5 → 9am &amp; 5pm on weekdays
         </p>
 
-        {error && <p className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
+        {error && <p role="alert" className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
 
         <button
           onClick={handleCreate}
@@ -278,7 +273,7 @@ export default function SchedulesPage() {
         </button>
       </div>
 
-      {!loading && schedules.length === 0 && (
+      {!error && !loading && schedules.length === 0 && (
         <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
           No schedules yet.
         </div>

@@ -1,4 +1,15 @@
-version: "3.9"
+x-server: &server
+  build: ./server
+  image: ${COMPOSE_PROJECT_NAME:-web-scraper}-server
+  environment: &services
+    DATABASE_URL: postgresql://scraper:scraper@postgres:5432/scraperdb
+    REDIS_URL: redis://redis:6379/0
+    CELERY_ALWAYS_EAGER: "false"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
 
 services:
   postgres:
@@ -8,81 +19,72 @@ services:
       POSTGRES_PASSWORD: scraper
       POSTGRES_DB: scraperdb
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "scraper", "-d", "scraperdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
-
-  worker:
-    build: ./server
-    command: celery -A workers.tasks worker --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
-      - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=${SECRET_KEY:-}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-      - AWS_REGION=${AWS_REGION:-us-east-1}
-      - S3_BUCKET=${S3_BUCKET:-}
-    depends_on:
-      - postgres
-      - redis
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
-      - ./server:/app
-
-  beat:
-    build: ./server
-    command: celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
-      - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=${SECRET_KEY:-}
-    depends_on:
-      - postgres
-      - redis
-    volumes:
-      - ./server:/app
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   api:
-    build: ./server
-    command: python -m uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
-    ports:
-      - "8000:8000"
+    <<: *server
+    env_file:
+      - path: ${SERVER_ENV_FILE:-./server/.env}
+        format: raw
     environment:
-      - DATABASE_URL=postgresql://scraper:scraper@postgres:5432/scraperdb
-      - REDIS_URL=redis://redis:6379/0
-      - SECRET_KEY=${SECRET_KEY:-}
-      - AUTH_USERNAME=${AUTH_USERNAME:-}
-      - AUTH_PASSWORD_HASH=${AUTH_PASSWORD_HASH:-}
-      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
-      - FRONTEND_ORIGIN=http://localhost:3000
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-      - AWS_REGION=${AWS_REGION:-us-east-1}
-      - S3_BUCKET=${S3_BUCKET:-}
+      <<: *services
+      ENVIRONMENT: production
+      FRONTEND_ORIGIN: http://localhost:${FRONTEND_PORT:-3000}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  worker:
+    <<: *server
+    command: celery -A workers.tasks worker --loglevel=info --concurrency=2
+    environment:
+      <<: *services
+      RATE_LIMIT_DELAY: ${RATE_LIMIT_DELAY:-1.5}
     depends_on:
-      - postgres
-      - redis
-    volumes:
-      - ./server:/app
+      api:
+        condition: service_healthy
+
+  beat:
+    <<: *server
+    command: celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
+    depends_on:
+      api:
+        condition: service_healthy
 
   frontend:
     build: .
-    command: pnpm run dev
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000/api
+      NEXT_PUBLIC_API_URL: http://localhost:${API_PORT:-8000}/api
     depends_on:
-      - api
-    volumes:
-      - .:/app
-      - /app/node_modules
-      - /app/.next
+      api:
+        condition: service_healthy
 
 volumes:
   pg_data:
+  redis_data:

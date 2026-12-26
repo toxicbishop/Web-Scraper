@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
-import { JobItem, listJobs } from "@/lib/api";
+import { getErrorMessage, JobItem, listJobs } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import StatusBadge from "@/components/StatusBadge";
 import Link from "next/link";
 
-const STATUS_FILTERS = ["all", "queued", "running", "done", "failed"] as const;
+const STATUS_FILTERS = ["all", "queued", "running", "retrying", "done", "skipped", "failed"] as const;
 const PAGE_SIZE = 20;
 
 export default function JobsPage() {
@@ -14,10 +14,12 @@ export default function JobsPage() {
   const [total, setTotal] = useState(0);
   const [skip, setSkip] = useState(0);
   const [statusFilter, setStatusFilter] = useState<(typeof STATUS_FILTERS)[number]>("all");
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError("");
     try {
       const res = await listJobs({
         status: statusFilter === "all" ? undefined : statusFilter,
@@ -26,7 +28,7 @@ export default function JobsPage() {
       });
       setJobs(res.items);
       setTotal(res.total);
-    } catch { /* ignore */ }
+    } catch (err) { setError(getErrorMessage(err, "Unable to load jobs.")); }
     finally { setLoading(false); }
   }, [statusFilter, skip]);
 
@@ -42,7 +44,7 @@ export default function JobsPage() {
     };
   }, [token, load]);
 
-  const hasActive = jobs.some((j) => j.status === "queued" || j.status === "running");
+  const hasActive = jobs.some((j) => j.status === "queued" || j.status === "running" || j.status === "retrying");
 
   useEffect(() => {
     if (!token || !hasActive) return;
@@ -99,7 +101,9 @@ export default function JobsPage() {
         ))}
       </div>
 
-      {!loading && jobs.length === 0 && (
+      {error && <p role="alert" className="mono text-xs mb-4" style={{ color: "var(--danger)" }}>{error}</p>}
+
+      {!error && !loading && jobs.length === 0 && (
         <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
           No jobs found. Queue one from <Link href="/scrape" className="mono" style={{ color: "var(--info)" }}>/scrape</Link>.
         </div>

@@ -2,6 +2,8 @@ const colors: Record<string, string> = {
   done:    "var(--success)",
   queued:  "var(--text-secondary)",
   running: "var(--accent)",
+  retrying: "var(--accent)",
+  skipped: "var(--text-secondary)",
   failed:  "var(--danger)",
 };
 

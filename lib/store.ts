@@ -7,7 +7,7 @@ interface AuthStore {
 }
 
 export const useAuthStore = create<AuthStore>((set) => ({
-  token: typeof window !== "undefined" ? localStorage.getItem("scraper_token") : null,
+  token: null,
   setToken: (t) => {
     localStorage.setItem("scraper_token", t);
     set({ token: t });
@@ -17,3 +17,9 @@ export const useAuthStore = create<AuthStore>((set) => ({
     set({ token: null });
   },
 }));
+
+// Zustand uses the initial state for server rendering and React hydration.
+// Restore the browser session separately so both first renders agree.
+if (typeof window !== "undefined") {
+  useAuthStore.setState({ token: localStorage.getItem("scraper_token") });
+}

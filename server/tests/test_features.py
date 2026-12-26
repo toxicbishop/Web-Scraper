@@ -4,7 +4,6 @@ import json
 import os
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -20,11 +19,6 @@ from scraper.fetcher import parse_html
 class StructuredExtractionAndFeaturesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if "redbeat" not in sys.modules:
-            redbeat_stub = types.ModuleType("redbeat")
-            redbeat_stub.RedBeatSchedulerEntry = MagicMock()
-            sys.modules["redbeat"] = redbeat_stub
-
         cls._tmpdir = tempfile.TemporaryDirectory()
         cls._orig_env = os.environ.copy()
         os.environ["DATABASE_URL"] = f"sqlite:///{cls._tmpdir.name}/features.db"
@@ -121,7 +115,7 @@ class StructuredExtractionAndFeaturesTests(unittest.TestCase):
 
         # Queue 2 jobs via API
         with patch("scraper.security.socket.getaddrinfo", return_value=fake_addrinfo), \
-             patch.object(self.main_mod.scrape_url, "delay", side_effect=[MagicMock(id="t-1"), MagicMock(id="t-2")]):
+             patch("workers.tasks.scrape_url.delay", side_effect=[MagicMock(id="t-1"), MagicMock(id="t-2")]):
             r1 = self.client.post("/api/scrape", json={"url": "https://alpha.example.com/a", "mode": "static"}, headers=headers)
             r2 = self.client.post("/api/scrape", json={"url": "https://beta.example.com/b", "mode": "playwright"}, headers=headers)
         self.assertEqual(r1.status_code, 200)
@@ -226,8 +220,15 @@ class StructuredExtractionAndFeaturesTests(unittest.TestCase):
         })
         self.assertIsNone(low)
 
-        # Duplicate hash is rejected
-        with patch.object(self.store_mod, "is_duplicate", return_value=True):
+        # A cache hit only suppresses content that is still stored.
+        with patch.object(self.store_mod, "is_duplicate", return_value=True), \
+             patch.object(self.store_mod, "mark_seen"):
+            self.store_mod.save_page({
+                "url": "https://original.example.com",
+                "title": "Valid Title",
+                "content": "Valid content " * 10,
+                "content_hash": "hash_dup",
+            })
             dup = self.store_mod.save_page({
                 "url": "https://dup.example.com",
                 "title": "Valid Title",

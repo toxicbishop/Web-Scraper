@@ -35,8 +35,23 @@ jobs:
         run: pnpm run build
 
   backend:
-    name: Backend Unit Tests
+    name: Backend Unit and Integration Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: scraper
+          POSTGRES_PASSWORD: scraper
+          POSTGRES_DB: scraper_test
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U scraper -d scraper_test" --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,3 +68,9 @@ jobs:
 
       - name: Run unit tests
         run: python -m unittest discover -s server/tests -v
+
+      - name: Check concurrent writes and schedule synchronization
+        env:
+          SCRAPER_TEST_DATABASE: postgresql://scraper:scraper@127.0.0.1:5432/scraper_test
+          SCRAPER_TEST_REDIS: redis://127.0.0.1:6379/0
+        run: python -m unittest discover -s server/integration -v

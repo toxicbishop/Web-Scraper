@@ -1,23 +1,8 @@
 "use client";
 import { useState } from "react";
-import { login } from "@/lib/api";
+import { getErrorMessage, login } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import { useRouter } from "next/navigation";
-
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (typeof err === "object" && err !== null) {
-    const maybeAxios = err as {
-      response?: { data?: { detail?: unknown } };
-      message?: unknown;
-    };
-    const detail = maybeAxios.response?.data?.detail;
-    if (typeof detail === "string" && detail.trim()) return detail;
-    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
-      return maybeAxios.message;
-    }
-  }
-  return fallback;
-}
 
 export default function AuthPage() {
   const { token, setToken } = useAuthStore();
@@ -66,7 +51,7 @@ export default function AuthPage() {
           style={{ background: "var(--bg)", border: "1px solid var(--border-strong)", color: "var(--text-primary)" }}
         />
 
-        {error && <p className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
+        {error && <p role="alert" className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
 
         <button
           onClick={handleLogin}

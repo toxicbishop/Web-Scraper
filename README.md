@@ -10,7 +10,7 @@
 ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-A production-grade web scraper with a FastAPI backend, async Celery task queue, Redis-backed deduplication and dynamic scheduling, PostgreSQL storage, and a Next.js dashboard.
+A web scraper with a FastAPI backend, async Celery task queue, Redis-backed deduplication and dynamic scheduling, PostgreSQL storage, and a Next.js dashboard.
 
 ## Stack
 
@@ -20,7 +20,7 @@ A production-grade web scraper with a FastAPI backend, async Celery task queue, 
 | Scraping | Playwright (stealth) + BeautifulSoup + lxml + requests |
 | Queue | Celery + Redis |
 | Scheduling | celery-redbeat — dynamic cron schedules, no Beat restart needed |
-| Deduplication | Redis (SHA-256 content hash, 7-day TTL) |
+| Deduplication | Redis hash hints (7-day TTL) checked against SQL rows |
 | Storage | PostgreSQL via SQLAlchemy |
 | Export | CSV stream download + S3 upload via boto3 |
 | API | FastAPI + JWT auth + slowapi rate limiting |
@@ -32,18 +32,34 @@ A production-grade web scraper with a FastAPI backend, async Celery task queue, 
 
 ```bash
 cp server/.env.example server/.env
-docker-compose up --build
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Put the generated value in `SECRET_KEY` in `server/.env`. Set `AUTH_USERNAME` and either `AUTH_PASSWORD_HASH` (run `python -m api.auth` from `server/`) or `AUTH_PASSWORD` for local testing. Use unquoted values. Docker Compose 2.30+ reads the file in raw mode so password hashes keep their dollar signs. Compose overrides the local SQLite and eager settings to use PostgreSQL, Redis and a worker. Set `RATE_LIMIT_DELAY` in the shell or root `.env` for the Docker worker.
+
+```bash
+docker compose up --build
 ```
 
 | Service | URL |
 |---|---|
 | API | http://localhost:8000 |
-| API docs (Swagger) | http://localhost:8000/docs |
+| API docs (Swagger) | http://localhost:8000/api/docs |
 | Frontend | http://localhost:3000 |
 
 ### Local (without Docker)
 
-#### Prerequisites: Install `make` (if not already installed)
+Install Python 3.12, Node.js 24 and pnpm 12. Activate a Python virtual environment and run these commands from the repository root.
+
+```bash
+pnpm install --frozen-lockfile
+python -m pip install -r server/requirements.txt httpx2
+python -m playwright install chromium
+```
+
+Configure `server/.env` as above with the SQLite and eager settings from the example. Eager mode runs scrapes inside the API. Redis, a Celery worker and Beat are required for recurring jobs. To run with a standalone worker locally, set `CELERY_ALWAYS_EAGER=false` and use an absolute SQLite path or a shared PostgreSQL URL for every process.
+
+#### Installing Make (optional)
 
 - **Windows**:
   ```powershell
@@ -110,7 +126,7 @@ celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
 
 ## API Reference
 
-All endpoints except `POST /token` and `GET /health` require `Authorization: Bearer <token>`.
+The paths below are relative to `/api`. All data and service checks require `Authorization: Bearer <token>`. Login, the root service info and liveness probes are public.
 
 ### Auth
 
@@ -144,7 +160,7 @@ POST /scrape
   }
   returns: { "job_id": 1, "task_id": "...", "status": "queued", "mode": "static" }
 
-GET  /status/{job_id}     poll job status
+GET  /status/{job_id}     queued, running, retrying, done, skipped or failed
 GET  /jobs                list crawl jobs (?status=done&skip=0&limit=20)
 GET  /stats               aggregate page, job, and schedule counts
 GET  /data                search/list scraped pages (?q=&domain=&skip=0&limit=20)
@@ -161,7 +177,7 @@ DELETE /data/{page_id}    delete a scraped page
 
 ### Scheduling
 
-Schedules use standard crontab syntax and take effect immediately without restarting the Beat process.
+Schedules use Celery crontab syntax in UTC. Invalid expressions return 400. Redis write failures return 503 and leave the prior SQL state intact. RedBeat checks for updates every five seconds.
 
 ```
 POST   /schedules           create a recurring scrape
@@ -190,13 +206,26 @@ POST /export/s3       upload CSV to S3
   returns: { "bucket": "...", "key": "...", "url": "..." }
 ```
 
-S3 export requires `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `S3_BUCKET` set in the environment (or passed in the request body). Without them the endpoint returns a 400 with a clear error.
+Set `S3_BUCKET` or provide a bucket in the request. Configure AWS credentials in the environment or use an IAM role. Downloads read 100 rows at a time. S3 uploads use an 8 MiB memory buffer and temporary disk space for larger files.
 
 ### Health
 
 ```
-GET /health   returns: { "status": "ok" }
+GET /health            API liveness, also available at /health outside the API prefix
+GET /health/services   authenticated database, Redis, worker and Beat status
 ```
+
+The dashboard checks services every 30 seconds. The database probe executes a query, the worker probe waits for a Celery ping, and the Beat probe checks the RedBeat lock (up to 30 seconds of lag). `inline` means the API runs scrapes itself. `unknown` means the service could not be checked.
+
+## Tests
+
+```bash
+python -m unittest discover -s server/tests -v
+pnpm run lint
+pnpm run build
+```
+
+For the integration suite, set `SCRAPER_TEST_DATABASE` and `SCRAPER_TEST_REDIS` to dedicated test PostgreSQL and Redis URLs. Run `python -m unittest discover -s server/integration -v` in a separate process. CI starts both services automatically.
 
 ## Architecture
 
@@ -213,13 +242,13 @@ POST /scrape
                 fetch_with_click_through()   mode=click_through
             └── parse_html() --> { url, title, content, hash }
             └── is_low_quality()? --> reject if no title and <40 chars content
-            └── is_duplicate()? --> Redis SHA-256 check
+            └── is_duplicate()? --> verify Redis hits against current SQL rows
             └── save_page() --> PostgreSQL
             └── mark_seen() --> Redis TTL
 
 POST /schedules
-    └── ScheduledScrape row created (PostgreSQL)
-    └── upsert_beat_entry() --> RedBeat entry saved to Redis
+    └── validate options and cron, flush pending SQL row
+    └── upsert_beat_entry() --> save to Redis before committing SQL
             └── RedBeat fires run_scheduled_scrape on cron
                     └── creates ScrapeJob --> scrape_url.delay()
 
@@ -227,7 +256,7 @@ GET /export
     └── pages_to_csv() --> StreamingResponse (text/csv)
 
 POST /export/s3
-    └── pages_to_csv() --> boto3 s3.put_object()
+    └── pages_to_csv() --> boto3 s3.upload_fileobj()
 ```
 
 ## Features
@@ -235,14 +264,14 @@ POST /export/s3
 - **Four scrape modes** — static, Playwright, infinite-scroll, and click-through extraction
 - **Anti-detection layer** — `--disable-blink-features=AutomationControlled`, rotating User-Agent pool, randomised jitter between page actions, randomised viewport per session
 - **Data-quality gate** — results with no title and under 40 characters of content are rejected before dedup or storage; catches silent blocks, captcha redirects, and failed renders
-- **Deduplication** — SHA-256 hash checked in Redis before any Postgres write; 7-day TTL
+- **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL. Existing URLs refresh in place, including when content reverts.
 - **Dynamic scheduling** — celery-redbeat stores schedules in Redis; add, enable, disable, or delete without restarting the Beat process (fully manageable via the `/schedules` UI)
 - **CSV and S3 export** — one endpoint streams a CSV directly; another uploads it to any S3-compatible bucket (triggerable via the `/schedules` UI)
-- **Retry logic** — Celery retries failed tasks 3 times with a 10-second backoff
+- **Retry logic** — Celery retries failed scrapes up to three times at 10-second intervals. Jobs stay active during retries. No usable pages yields `skipped`. Failed dispatch returns 503 and records a failed job.
 - **JWT auth** — stateless token auth on all data and schedule endpoints
-- **Rate limiting** — per-domain configurable delay in the fetcher; slowapi on the API (10 req/min on `/scrape`, 30 req/min on `/data`)
+- **Rate limiting** — configurable delay before each fetch in the fetcher; slowapi on the API (10 req/min on `/scrape`, 30 req/min on `/data`)
 - **Incremental scraping** — `last_seen_at` updated on re-visits; content updated in place, not duplicated
-- **One-command deploy** — `docker-compose up --build` starts all six services
+- **Docker Compose** — after configuring credentials, `docker compose up --build` starts all six services
 
 ## Environment Variables
 

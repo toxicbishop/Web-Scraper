@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { ExtractedData, getPage } from "@/lib/api";
+import { getErrorMessage, ExtractedData, getPage } from "@/lib/api";
 
 interface Props {
   id: number;
@@ -25,6 +25,7 @@ export default function PageRow({
   const [showFullText, setShowFullText] = useState(false);
   const [full, setFull] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<ExtractedData | null>(null);
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -34,12 +35,13 @@ export default function PageRow({
       return;
     }
     setLoading(true);
+    setError("");
     try {
       const d = await getPage(id);
       setFull(d.content);
       setExtracted(d.extracted_data);
       setExpanded(true);
-    } catch { /* ignore */ }
+    } catch (err) { setError(getErrorMessage(err, "Unable to load page details.")); }
     finally { setLoading(false); }
   }
 
@@ -97,6 +99,7 @@ export default function PageRow({
         </span>
       </div>
 
+      {error && <p role="alert" className="mono text-xs px-4 pb-3" style={{ color: "var(--danger)" }}>{error}</p>}
       {expanded && (
         <div className="border-t px-4 py-3 space-y-3" style={{ borderColor: "var(--border)" }}>
           {extracted?.meta_description && (

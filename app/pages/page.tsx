@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
-import { deletePage, listPages, PageSummary } from "@/lib/api";
+import { getErrorMessage, deletePage, listPages, PageSummary } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import PageRow from "@/components/PageRow";
 import Link from "next/link";
@@ -16,10 +16,12 @@ export default function PagesPage() {
   const [domainInput, setDomainInput] = useState("");
   const [q, setQ] = useState("");
   const [domain, setDomain] = useState("");
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError("");
     try {
       const res = await listPages({
         q: q || undefined,
@@ -29,7 +31,7 @@ export default function PagesPage() {
       });
       setPages(res.items);
       setTotal(res.total);
-    } catch { /* ignore */ }
+    } catch (err) { setError(getErrorMessage(err, "Unable to load pages.")); }
     finally { setLoading(false); }
   }, [q, domain, skip]);
 
@@ -61,8 +63,12 @@ export default function PagesPage() {
   }
 
   async function handleDelete(id: number) {
-    await deletePage(id);
-    await load();
+    try {
+      await deletePage(id);
+      await load();
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to delete page."));
+    }
   }
 
   if (!token) {
@@ -134,7 +140,9 @@ export default function PagesPage() {
         </div>
       </form>
 
-      {!loading && pages.length === 0 && (
+      {error && <p role="alert" className="mono text-xs mb-4" style={{ color: "var(--danger)" }}>{error}</p>}
+
+      {!error && !loading && pages.length === 0 && (
         <div className="border rounded-md p-6 text-center text-sm" style={{ borderColor: "var(--border)", background: "var(--panel)", color: "var(--text-secondary)" }}>
           {q || domain ? "No pages match your filter." : "No pages scraped yet."}
         </div>

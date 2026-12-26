@@ -1,0 +1,240 @@
+import os
+import csv
+import io
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+URL = "https://example.org/page"
+
+
+class RecentHashes:
+    def __init__(self):
+        self.keys = set()
+
+    def exists(self, key):
+        return int(key in self.keys)
+
+    def ping(self):
+        raise ConnectionError("offline")
+
+    def setex(self, key, ttl, value):
+        self.keys.add(key)
+
+
+class ReliabilityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        env = patch.dict(os.environ, DATABASE_URL="sqlite://", AUTH_USERNAME="check",
+                         AUTH_PASSWORD="temporary", AUTH_PASSWORD_HASH="",
+                         SECRET_KEY="temporary-secret-only-for-reliability-tests",
+                         REDIS_URL="redis://localhost:6379/0", PYTHON_DOTENV_DISABLED="1")
+        env.start()
+        cls.addClassCleanup(env.stop)
+        from api import main
+        from models import db
+        from pipeline import store, export
+        from workers import tasks
+        cls.main, cls.db, cls.store, cls.export, cls.tasks = main, db, store, export, tasks
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        engine = create_engine(f"sqlite:///{root.name}/db.sqlite", connect_args={"check_same_thread": False})
+        self.addCleanup(engine.dispose)
+        self.enterContext(patch.object(self.db, "engine", engine))
+        self.session = sessionmaker(bind=engine)
+        for module in [self.db, self.tasks, self.store, self.export]:
+            self.enterContext(patch.object(module, "SessionLocal", self.session))
+        self.enterContext(patch.object(self.store, "r", RecentHashes()))
+        self.enterContext(patch("scraper.security.socket.getaddrinfo",
+                                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]))
+        self.client = self.enterContext(TestClient(self.main.app, raise_server_exceptions=False))
+        login = self.client.post("/api/token", json={"username": "check", "password": "temporary"})
+        self.client.headers.update({"Authorization": "Bearer " + login.json()["access_token"]})
+
+    def set_eager(self, enabled):
+        config = self.tasks.app.conf
+        self.addCleanup(config.update, task_always_eager=config.task_always_eager)
+        config.update(task_always_eager=enabled)
+
+    def save(self, title="A", url=URL):
+        return self.store.save_page({"url": url, "title": title, "content": title,
+                                     "content_hash": "hash-" + title})
+
+    def schedule(self, **options):
+        return self.client.post("/api/schedules", json={"url": URL, **options})
+
+    def test_deleted_page_can_be_saved_again(self):
+        row = self.save()
+        self.assertEqual(self.client.delete(f"/api/data/{row.id}").status_code, 200)
+        self.save()
+        self.assertEqual(self.client.get("/api/stats").json()["total_pages"], 1)
+
+    def test_reverted_content_is_current_again(self):
+        row = self.save()
+        self.save("B")
+        self.save("A")
+        self.assertEqual(self.client.get(f"/api/data/{row.id}").json()["title"], "A")
+
+    def test_unchanged_page_refreshes_last_seen_without_creating_a_copy(self):
+        row = self.save()
+        with self.session.begin() as session:
+            session.get(self.db.ScrapedPage, row.id).last_seen_at = datetime(2001, 1, 1)
+        self.save()
+        with self.session() as session:
+            current = session.query(self.db.ScrapedPage).one()
+            self.assertEqual(current.id, row.id)
+            self.assertGreater(current.last_seen_at, datetime(2001, 1, 1))
+
+    def test_invalid_cron_and_missing_selector_never_become_active(self):
+        with patch("scheduler.manager.RedBeatSchedulerEntry.save"):
+            for params in [{"minute": "90"}, {"minute": "*/0"}, {"hour": "*/2xyz"},
+                           {"mode": "click_through", "item_selector": "  "}]:
+                with self.subTest(params=params):
+                    self.assertEqual(self.schedule(**params).status_code, 400)
+        self.assertEqual(self.client.get("/api/schedules").json(), [])
+
+    def test_scheduler_write_failure_does_not_create_a_phantom_schedule(self):
+        with patch("scheduler.manager.RedBeatSchedulerEntry.save", side_effect=ConnectionError):
+            self.assertEqual(self.schedule().status_code, 503)
+        self.assertEqual(self.client.get("/api/stats").json()["active_schedules"], 0)
+
+    def test_failed_pause_delete_and_resume_preserve_previous_state(self):
+        with patch("scheduler.manager.RedBeatSchedulerEntry.save"):
+            schedule_id = self.schedule().json()["id"]
+        path = f"/api/schedules/{schedule_id}"
+        with patch("scheduler.manager.RedBeatSchedulerEntry.from_key", side_effect=ConnectionError):
+            self.assertEqual(self.client.patch(path, params={"enabled": False}).status_code, 503)
+            self.assertEqual(self.client.delete(path).status_code, 503)
+        self.assertEqual(self.client.get("/api/stats").json()["active_schedules"], 1)
+        with patch("scheduler.manager.RedBeatSchedulerEntry.from_key", side_effect=KeyError):
+            self.assertEqual(self.client.patch(path, params={"enabled": False}).status_code, 200)
+        with patch("scheduler.manager.RedBeatSchedulerEntry.save", side_effect=ConnectionError):
+            self.assertEqual(self.client.patch(path, params={"enabled": True}).status_code, 503)
+        self.assertEqual(self.client.get("/api/stats").json()["active_schedules"], 0)
+
+    def test_dispatch_failure_records_failed_manual_and_scheduled_jobs(self):
+        with patch("scheduler.manager.RedBeatSchedulerEntry.save"):
+            schedule_id = self.schedule().json()["id"]
+        with patch.object(self.tasks.scrape_url, "delay", side_effect=ConnectionError("offline")):
+            response = self.client.post("/api/scrape", json={"url": URL})
+            self.assertEqual(response.status_code, 503)
+            with self.assertRaises(RuntimeError):
+                self.tasks.run_scheduled_scrape.run(schedule_id)
+        jobs = self.client.get("/api/jobs").json()["items"]
+        self.assertEqual([job["status"] for job in jobs], ["failed", "failed"])
+        self.assertTrue(all(job["finished_at"] and job["error"] for job in jobs))
+        self.assertIsNone(self.client.get("/api/schedules").json()[0]["last_triggered_at"])
+
+    def test_retries_stay_active_and_final_success_has_no_stale_error(self):
+        from celery.exceptions import Retry
+        with self.session.begin() as session:
+            session.add(self.db.ScrapeJob(url=URL))
+        task = self.tasks.scrape_url
+        with patch("scraper.fetcher.fetch_page_static", side_effect=TimeoutError("timeout")), \
+                patch.object(task, "retry", side_effect=Retry()):
+            with self.assertRaises(Retry):
+                task.run(URL, job_id=1)
+        pending = self.client.get("/api/status/1").json()
+        self.assertEqual(pending["status"], "retrying")
+        self.assertIsNone(pending["finished_at"])
+        with patch("scraper.fetcher.fetch_page_static", return_value={
+                "url": URL, "title": "OK", "content": "OK", "content_hash": "ok"}):
+            task.run(URL, job_id=1)
+        result = self.client.get("/api/status/1").json()
+        self.assertEqual(result["status"], "done")
+        self.assertIsNone(result["error"])
+        self.assertIsNotNone(result["finished_at"])
+
+    def test_eager_exhaustion_finishes_job_instead_of_returning_queued(self):
+        self.set_eager(True)
+        with patch("scraper.fetcher.fetch_page_static", side_effect=TimeoutError("timeout")):
+            response = self.client.post("/api/scrape", json={"url": URL})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "failed")
+        job = self.client.get("/api/status/1").json()
+        self.assertEqual(job["error"], "timeout")
+        self.assertIsNotNone(job["finished_at"])
+
+    def test_no_usable_result_is_not_reported_as_done(self):
+        with self.session.begin() as session:
+            session.add(self.db.ScrapeJob(url=URL))
+        with patch("scraper.fetcher.fetch_with_click_through", return_value=[]):
+            self.tasks.scrape_url.run(URL, job_id=1, mode="click_through", item_selector=".card")
+        job = self.client.get("/api/status/1").json()
+        self.assertEqual(job["status"], "skipped")
+        self.assertTrue(job["error"])
+
+    def test_dependency_health_reports_db_and_queue_separately(self):
+        self.set_eager(False)
+        response = self.client.get("/api/health/services")
+        self.assertEqual(response.status_code, 200)
+        services = response.json()
+        self.assertEqual(services["database"], "online")
+        self.assertEqual(services["redis"], "offline")
+        self.assertEqual(services["worker"], "unknown")
+        self.assertEqual(services["beat"], "unknown")
+
+    def test_service_checks_use_inline_state_and_report_db_outages(self):
+        self.set_eager(True)
+        with patch.object(self.db.engine, "connect", side_effect=ConnectionError):
+            response = self.client.get("/api/health/services")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["database"], "offline")
+        self.assertEqual(response.json()["worker"], "inline")
+        self.assertEqual(self.client.get("/api/health").json(), {"status": "ok"})
+
+    def test_all_downloads_stream_without_materializing_the_page_table(self):
+        with self.session.begin() as db:
+            db.add_all(self.db.ScrapedPage(url=f"{URL}/{i}", title=f"page {i}", status="done")
+                       for i in range(105))
+        with patch("sqlalchemy.orm.Query.all", side_effect=AssertionError("unbounded read")):
+            for fmt in ["csv", "json", "md"]:
+                with self.subTest(fmt=fmt):
+                    resp = self.client.get("/api/export", params={"format": fmt})
+                    self.assertEqual(resp.status_code, 200)
+                    if fmt == "csv":
+                        self.assertEqual(len(list(csv.DictReader(io.StringIO(resp.text)))), 105)
+                    elif fmt == "json":
+                        self.assertEqual(len(resp.json()), 105)
+                    else:
+                        self.assertEqual(resp.text.count("## page "), 105)
+
+    def test_s3_export_does_not_materialize_the_page_table(self):
+        self.save("sample")
+        uploaded = {}
+
+        class Bucket:
+            def upload_fileobj(self, stream, bucket, key, **kwargs):
+                uploaded[bucket] = stream.read().decode()
+
+        with patch("boto3.client", return_value=Bucket()), \
+                patch("sqlalchemy.orm.Query.all", side_effect=AssertionError("unbounded read")):
+            resp = self.client.post("/api/export/s3", json={"bucket": "test-bucket"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("sample", uploaded["test-bucket"])
+
+    def test_streams_are_valid_even_with_zero_pages(self):
+        response = self.client.get("/api/export?format=json")
+        self.assertEqual(json.loads(response.text), [])
+        self.assertIn("content_preview", self.client.get("/api/export").text)
+        self.assertIn("# Scraped Pages", self.client.get("/api/export?format=md").text)
+
+    def test_worker_and_beat_status_are_independent(self):
+        self.set_eager(False)
+        with patch.object(self.store.r, "ping", return_value=True), \
+                patch.object(self.store.r, "ttl", create=True, return_value=-2), \
+                patch.object(self.tasks.app.control, "ping", return_value=[{"worker": {"ok": "pong"}}]):
+            services = self.client.get("/api/health/services").json()
+        self.assertEqual(services["beat"], "offline")
+        self.assertEqual(services["worker"], "online")

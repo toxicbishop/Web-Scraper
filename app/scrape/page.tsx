@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { triggerScrape, getJobStatus, ScrapeMode } from "@/lib/api";
+import { getErrorMessage, triggerScrape, getJobStatus, ScrapeMode } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import StatusBadge from "@/components/StatusBadge";
 import Link from "next/link";
@@ -11,21 +11,6 @@ const modes: { value: ScrapeMode; label: string; hint: string }[] = [
   { value: "scroll", label: "scroll", hint: "infinite-scroll feed" },
   { value: "click_through", label: "click_through", hint: "opens each list item for detail data" },
 ];
-
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (typeof err === "object" && err !== null) {
-    const maybeAxios = err as {
-      response?: { data?: { detail?: unknown } };
-      message?: unknown;
-    };
-    const detail = maybeAxios.response?.data?.detail;
-    if (typeof detail === "string" && detail.trim()) return detail;
-    if (typeof maybeAxios.message === "string" && maybeAxios.message.trim()) {
-      return maybeAxios.message;
-    }
-  }
-  return fallback;
-}
 
 export default function ScrapePage() {
   const { token } = useAuthStore();
@@ -81,7 +66,9 @@ export default function ScrapePage() {
   async function refresh() {
     if (!job) return;
     setBusy(true);
+    setError("");
     try { setJob(await getJobStatus(job.job_id)); }
+    catch (err) { setError(getErrorMessage(err, "Unable to refresh this job.")); }
     finally { setBusy(false); }
   }
 
@@ -182,7 +169,7 @@ export default function ScrapePage() {
           />
         </div>
 
-        {error && <p className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
+        {error && <p role="alert" className="mono text-[12px] mb-3" style={{ color: "var(--danger)" }}>{error}</p>}
 
         <button
           onClick={handleScrape}

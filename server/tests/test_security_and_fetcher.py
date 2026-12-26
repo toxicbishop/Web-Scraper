@@ -1,7 +1,6 @@
 import os
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -206,11 +205,6 @@ class FetcherSecurityAndBugfixTests(unittest.TestCase):
 class ApiEndpointSecurityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if "redbeat" not in sys.modules:
-            redbeat_stub = types.ModuleType("redbeat")
-            redbeat_stub.RedBeatSchedulerEntry = MagicMock()
-            sys.modules["redbeat"] = redbeat_stub
-
         cls._tmpdir = tempfile.TemporaryDirectory()
         cls._orig_env = os.environ.copy()
         os.environ["DATABASE_URL"] = f"sqlite:///{cls._tmpdir.name}/test.db"
@@ -291,7 +285,7 @@ class ApiEndpointSecurityTests(unittest.TestCase):
         headers = self._auth_header()
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
         with patch("scraper.security.socket.getaddrinfo", return_value=fake_addrinfo), \
-             patch.object(self.main_mod.scrape_url, "delay", return_value=MagicMock(id="task-123")):
+             patch("workers.tasks.scrape_url.delay", return_value=MagicMock(id="task-123")):
             resp = self.client.post("/api/scrape", json={"url": "https://example.com"}, headers=headers)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["status"], "queued")
