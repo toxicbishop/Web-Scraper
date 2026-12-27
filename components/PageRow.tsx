@@ -41,6 +41,7 @@ export default function PageRow({ id, title, url, content_preview, scraped_at, h
       {value && <>
         {value.version_count > 1 && <VersionHistory key={value.version_count} page={value} />}
         {value.last_seen_at && <small>Last checked {dateTime(value.last_seen_at)}</small>}
+        {value.content_truncated && <p className="hint">An earlier scrape truncated this text at 50,000 characters. Scrape the page again to save its full current text.</p>}
         {extracted?.meta_description && <p>{extracted.meta_description}</p>}
         {extracted?.fields && <dl className="fields">
           {Object.entries(extracted.fields).map(([name, text]) => <div key={name}>

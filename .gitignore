@@ -30,8 +30,10 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# Local credentials and overrides at any depth. Keep only sanitized examples.
 .env
+.env.*
+!.env.example
 
 # vercel
 .vercel

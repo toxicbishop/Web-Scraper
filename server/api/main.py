@@ -32,6 +32,9 @@ from pipeline.notifications import notify_job
 from redbeat.schedulers import ensure_conf
 from scheduler.manager import upsert_beat_entry, remove_beat_entry, schedule_cron
 from pipeline.export import pages_to_csv, pages_to_json, pages_to_markdown, upload_csv_to_s3
+from scraper.fetcher import compile_fields
+from scraper.content import legacy_truncation
+from scraper.hosts import hostname
 from scraper.security import validate_public_http_url
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -202,6 +205,10 @@ def validate_scrape(body: ScrapeRequest):
     if body.selectors and (len(body.selectors) > 50 or any(len(k) > 128 or len(v) > 1024
                                                         for k, v in body.selectors.items())):
         raise HTTPException(status_code=400, detail="Use up to 50 fields, 128 characters per name and 1024 per selector.")
+    try:
+        compile_fields(body.selectors)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return target_url
 
 
@@ -292,11 +299,11 @@ def job_status(job_id: int, db: Session = Depends(workspace)):
     events = (db.query(JobEvent).filter_by(job_id=job_id)
               .order_by(JobEvent.id.desc()).limit(200).all())
     # Never link to a newer scrape at the same URL or a deleted page.
-    pages = (owned(db, ScrapedPage).join(JobEvent, JobEvent.page_id == ScrapedPage.id)
+    pages = (page_previews(db).join(JobEvent, JobEvent.page_id == ScrapedPage.id)
              .filter(JobEvent.job_id == job_id, JobEvent.page_hash == ScrapedPage.content_hash)
              .filter(or_(JobEvent.page_version == ScrapedPage.version_count,
                          JobEvent.page_version.is_(None) & (ScrapedPage.version_count <= 1)))
-             .order_by(JobEvent.id).limit(20).all())
+             .group_by(ScrapedPage.id).order_by(func.min(JobEvent.id)).limit(20).all())
     return {
         **job_summary(job),
         "events": [{"status": e.status, "message": e.message, "created_at": e.created_at,
@@ -360,6 +367,16 @@ def get_stats(db: Session = Depends(workspace)):
     }
 
 
+def page_previews(db):
+    # Keep full documents and extracted fields out of polling and list responses.
+    return owned(db, ScrapedPage).with_entities(
+        ScrapedPage.id, ScrapedPage.url, ScrapedPage.title, ScrapedPage.scraped_at,
+        ScrapedPage.version_count, ScrapedPage.changed_at,
+        func.substr(ScrapedPage.content, 1, 300).label("content"),
+        ScrapedPage.extracted_data.is_not(None).label("extracted_data"),
+    )
+
+
 def page_summary(page):
     return {
         "id": page.id, "url": page.url, "title": page.title, "scraped_at": page.scraped_at,
@@ -381,7 +398,7 @@ def list_data(
 ):
     limit = max(1, min(limit, 100))
     skip = max(0, skip)
-    query = owned(db, ScrapedPage).filter(ScrapedPage.status == "done")
+    query = page_previews(db).filter(ScrapedPage.status == "done")
     if changed:
         query = query.filter(ScrapedPage.version_count > 1)
 
@@ -396,8 +413,12 @@ def list_data(
         )
 
     if domain and domain.strip():
-        dom = domain.strip().lower()
-        query = query.filter(ScrapedPage.url.ilike(f"%{dom}%"))
+        try:
+            dom = hostname(domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Enter a domain name or website URL.") from exc
+        query = query.filter(or_(ScrapedPage.hostname == dom,
+                                 ScrapedPage.hostname.endswith("." + dom, autoescape=True)))
 
     total = query.count()
     pages = (
@@ -430,6 +451,7 @@ def page_content(page):
             extracted_data = None
     return {
         "title": page.title, "content": page.content,
+        "content_truncated": legacy_truncation(page, extracted_data),
         "content_hash": page.content_hash, "extracted_data": extracted_data,
     }
 

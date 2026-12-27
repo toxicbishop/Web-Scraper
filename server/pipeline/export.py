@@ -12,6 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from boto3.exceptions import S3UploadFailedError
 
 from models.db import PRIMARY, SessionLocal, ScrapedPage
+from scraper.content import legacy_truncation
 
 S3_BUCKET = os.getenv("S3_BUCKET", "")
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
@@ -26,8 +27,10 @@ def _parse_extracted(raw: str | None):
         return None
 
 
-def _pages(owner_id, *, preview=False, batch_size=100):
+def _pages(owner_id, *, preview=False):
     """Read a stable, descending ID range and return the connection between batches."""
+    # Full bodies may now approach the 2 MiB document limit.
+    batch_size = 100 if preview else 8
     content = func.substr(ScrapedPage.content, 1, 500) if preview else ScrapedPage.content
     query = (select(ScrapedPage.id, ScrapedPage.url, ScrapedPage.title, ScrapedPage.content_hash,
                     ScrapedPage.scraped_at, ScrapedPage.last_seen_at, content.label("content"),
@@ -49,7 +52,8 @@ def pages_to_csv(full: bool = False, *, owner_id=PRIMARY):
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     content_col = "content" if full else "content_preview"
-    writer.writerow(["id", "url", "title", "content_hash", "scraped_at", "last_seen_at", content_col, "extracted_data"])
+    writer.writerow(["id", "url", "title", "content_hash", "scraped_at", "last_seen_at",
+                     *(["content_truncated"] if full else []), content_col, "extracted_data"])
     yield buffer.getvalue()
     for page in _pages(owner_id, preview=not full):
         buffer.seek(0)
@@ -57,11 +61,12 @@ def pages_to_csv(full: bool = False, *, owner_id=PRIMARY):
         content = page.content or ""
         if not full:
             content = content[:500].replace("\n", " ")
+        flags = [str(legacy_truncation(page, _parse_extracted(page.extracted_data))).lower()] if full else []
         writer.writerow([
             page.id, page.url, page.title or "", page.content_hash or "",
             page.scraped_at.isoformat() if page.scraped_at else "",
             page.last_seen_at.isoformat() if page.last_seen_at else "",
-            content, page.extracted_data or "",
+            *flags, content, page.extracted_data or "",
         ])
         yield buffer.getvalue()
 
@@ -70,13 +75,15 @@ def pages_to_json(*, owner_id=PRIMARY):
     yield "["
     for index, page in enumerate(_pages(owner_id)):
         prefix = ",\n" if index else ""
+        extracted = _parse_extracted(page.extracted_data)
         yield prefix + json.dumps({
             "id": page.id,
             "url": page.url,
             "title": page.title or "",
             "content": page.content or "",
             "content_hash": page.content_hash or "",
-            "extracted_data": _parse_extracted(page.extracted_data),
+            "extracted_data": extracted,
+            "content_truncated": legacy_truncation(page, extracted),
             "scraped_at": page.scraped_at.isoformat() if page.scraped_at else None,
             "last_seen_at": page.last_seen_at.isoformat() if page.last_seen_at else None,
         })
@@ -94,6 +101,8 @@ def pages_to_markdown(*, owner_id=PRIMARY):
             f"- **Scraped**: {scraped}",
         ]
         extracted = _parse_extracted(p.extracted_data)
+        if legacy_truncation(p, extracted):
+            lines.append("- Saved text was truncated at 50,000 characters.")
         if extracted and isinstance(extracted, dict):
             if extracted.get("meta_description"):
                 lines.append(f"- **Description**: {extracted['meta_description']}")

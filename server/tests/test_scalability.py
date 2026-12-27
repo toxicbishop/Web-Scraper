@@ -110,6 +110,7 @@ class ScalabilityTests(ScraperTestCase):
         with engine.begin() as conn:
             self.assertEqual(tuple(conn.exec_driver_sql("SELECT id,title,owner_id FROM scraped_pages").one()),
                              (7, "Old", "primary"))
+            self.assertEqual(conn.exec_driver_sql("SELECT hostname FROM scraped_pages").scalar(), "example.org")
             conn.exec_driver_sql("INSERT INTO scraped_pages(owner_id,url) VALUES ('b','https://example.org')")
             self.assertGreaterEqual(conn.exec_driver_sql("SELECT COUNT(*) FROM schema_migrations").scalar(), 2)
         indexes = inspect(engine).get_indexes("scrape_jobs")

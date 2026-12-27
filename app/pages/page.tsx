@@ -37,7 +37,7 @@ export default function PagesPage() {
         setSkip(0);
       }} onReset={() => { setFilters({ q: "", domain: "" }); setSkip(0); }}>
         <input name="q" aria-label="Search pages" placeholder="Search title, URL or text" />
-        <input name="domain" aria-label="Domain" placeholder="Domain" />
+        <input name="domain" aria-label="Domain" placeholder="Domain" title="Matches this host and its subdomains" />
         <button className="btn primary"><Icon name="search" size={16} />Search</button>
         {(filters.q || filters.domain) && <button type="reset" className="btn">Clear</button>}
       </form>

@@ -9,7 +9,7 @@ import { Empty, Header, Icon, Notice, SignedOut } from "@/components/Console";
 
 const formats: [ExportFormat, string, string][] = [
   ["csv", "CSV", "Spreadsheet rows, including metadata and extracted fields."],
-  ["json", "JSON", "Full text, structured fields and links for each page."],
+  ["json", "JSON", "Saved text, structured fields and links for each page."],
   ["md", "Markdown", "Readable document with page headings, URLs and content."],
 ];
 
@@ -66,7 +66,7 @@ export default function ExportsPage() {
           </fieldset>
           {format === "csv" && <label className="inline">
             <input type="checkbox" checked={full} onChange={e => setFull(e.target.checked)} />
-            Include full text instead of 500-character previews
+            Include all saved text instead of 500-character previews
           </label>}
           <button className="btn primary" disabled={blocked} onClick={() => run("download")}>
             <Icon name="exports" />{busy === "download" ? "Preparing file…" : "Download " + formats.find(([id]) => id === format)?.[1]}

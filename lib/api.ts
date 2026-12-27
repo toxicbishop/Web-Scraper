@@ -138,6 +138,7 @@ export interface PageDetail {
   url: string;
   title: string;
   content: string;
+  content_truncated: boolean;
   content_hash: string;
   extracted_data: ExtractedData | null;
   scraped_at: string;
@@ -146,7 +147,7 @@ export interface PageDetail {
   changed_at: string | null;
 }
 
-export type PageVersion = Pick<PageDetail, "title" | "content" | "content_hash" | "extracted_data"> & {
+export type PageVersion = Pick<PageDetail, "title" | "content" | "content_hash" | "extracted_data" | "content_truncated"> & {
   number: number;
   created_at: string;
 };

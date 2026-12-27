@@ -3,6 +3,7 @@ from sqlalchemy import MetaData, inspect, text
 from sqlalchemy.schema import CreateTable
 
 from models.db import Base, ScrapedPage
+from scraper.hosts import stored_host
 
 
 def add_missing(conn, changes):
@@ -80,7 +81,25 @@ def indexes(conn):
                 index.create(conn, checkfirst=True)
 
 
-REVISIONS = (baseline, ownership, indexes)
+def page_hostnames(conn):
+    add_missing(conn, [("scraped_pages", "hostname", "VARCHAR(253)")])
+    if "url" not in {c["name"] for c in inspect(conn).get_columns("scraped_pages")}:
+        return  # Very early, title-only records have no host to backfill.
+    cursor = None
+    while True:
+        query = "SELECT id, url FROM scraped_pages WHERE hostname IS NULL AND url IS NOT NULL"
+        if cursor is not None:
+            query += " AND id > :cursor"
+        rows = conn.execute(text(query + " ORDER BY id LIMIT 500"), {"cursor": cursor}).all()
+        if not rows:
+            break
+        conn.execute(text("UPDATE scraped_pages SET hostname = :host WHERE id = :id"),
+                     [{"id": row.id, "host": stored_host(row.url)} for row in rows])
+        cursor = rows[-1].id
+    indexes(conn)
+
+
+REVISIONS = (baseline, ownership, indexes, page_hostnames)
 
 
 def upgrade(engine):

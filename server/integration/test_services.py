@@ -53,6 +53,24 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(self.client.delete, f"/api/data/{restored.id}")
         self.assertEqual(self.client.get(f"/api/data/{restored.id}").json()["url"], self.url)
 
+    def test_concurrent_new_urls_with_the_same_content_are_deduplicated(self):
+        from scraper.fetcher import parse_html
+        from threading import Barrier
+        data = parse_html(self.url, f"<title>{self.url}</title>")
+        self.addCleanup(self.store.r.delete, "scraper:seen:" + data["content_hash"])
+        ready = Barrier(4)
+
+        def save(index):
+            ready.wait(timeout=5)
+            return self.store.save_page(dict(data, url=f"{self.url}/{index}"))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pages = [page for page in pool.map(save, range(4)) if page]
+        for page in pages:
+            self.addCleanup(self.client.delete, f"/api/data/{page.id}")
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(self.client.get("/api/data", params={"domain": "example.org", "q": self.url}).json()["total"], 1)
+
     def test_concurrent_page_changes_keep_every_version_in_order(self):
         from scraper.fetcher import parse_html
         pages = [parse_html(self.url, f"<title>{self.url} version {n}</title>") for n in range(8)]
@@ -181,6 +199,7 @@ class ServiceTests(unittest.TestCase):
             with engine.begin() as conn:
                 self.assertEqual(tuple(conn.exec_driver_sql("SELECT title,owner_id FROM scraped_pages").one()),
                                  ("Original", "primary"))
+                self.assertEqual(conn.exec_driver_sql("SELECT hostname FROM scraped_pages").scalar(), "example.org")
                 conn.exec_driver_sql("INSERT INTO scraped_pages(url,owner_id) VALUES ('https://example.org','member')")
                 self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM scraped_pages").scalar(), 2)
         finally:

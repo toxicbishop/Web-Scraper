@@ -10,6 +10,7 @@ load_dotenv()
 from models.db import Account, PRIMARY, SessionLocal, ScrapeJob, ScheduledScrape, utcnow
 from models.jobs import ACTIVE, transition, JobStopped
 from pipeline.notifications import notify_job
+from scraper.throttle import RateLimitUnavailable
 from workers import limits
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -98,6 +99,20 @@ def dispatch_scrape(db, url, mode, *, owner_id, retry_of=None, background_tasks=
     db.commit()
     db.refresh(job)
     return job
+
+
+def retryable(exc):
+    import requests
+    from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
+    from sqlalchemy.exc import OperationalError
+    from scraper.fetcher import DocumentError
+
+    if isinstance(exc, DocumentError):
+        return exc.status in (408, 425, 429) or 500 <= exc.status < 600
+    if isinstance(exc, BrowserError):
+        return isinstance(exc, BrowserTimeout) or "net::ERR_" in str(exc)
+    return isinstance(exc, (ConnectionError, TimeoutError, requests.ConnectionError, requests.Timeout,
+                            requests.exceptions.ChunkedEncodingError, RateLimitUnavailable, OperationalError))
 
 
 @app.task(bind=True, base=limits.ScrapeTask, max_retries=3, default_retry_delay=10)
@@ -195,7 +210,7 @@ def scrape_url(
         return {"status": "failed"}
     except Exception as exc:
         try:
-            if self.request.retries >= self.max_retries:
+            if self.request.retries >= self.max_retries or not retryable(exc):
                 record("failed", f"Scrape failed: {exc}", error=str(exc))
                 raise
             record("retrying", f"Retry scheduled: {exc}", error=str(exc))

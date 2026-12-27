@@ -66,6 +66,7 @@ def check(browser, width):
             data = dict(**PAGE, content="Detailed result text", content_hash="after", extracted_data={"fields": {"Price": "42"}})
         elif path == "data/1/versions/1":
             data = dict(number=1, title=PAGE["title"], created_at=NOW, content="Original result text", content_hash="before",
+                        content_truncated=True,
                         extracted_data={"fields": {"Price": "31"}})
         elif path == "selectors/preview":
             data = dict(url=URL, truncated=False, elements=[
@@ -145,6 +146,7 @@ def check(browser, width):
     page.get_by_text("Detailed result text").wait_for()
     page.get_by_role("button", name="Version history").click()
     page.get_by_text("Original", exact=True).wait_for()
+    assert "truncated" in page.locator(".history-body").inner_text()
     assert not page.get_by_text("The current content matches this earlier version.").count()
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     for name in ("jobs", "pages", "schedules", "exports", "auth", "dashboard"):

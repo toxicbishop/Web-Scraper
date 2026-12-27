@@ -4,6 +4,7 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from uuid import uuid4
 import os
 from dotenv import load_dotenv
+from scraper.hosts import stored_host
 
 load_dotenv()
 
@@ -54,11 +55,13 @@ class ScrapedPage(Owned, Base):
                       Index("ix_page_owner_recent", "owner_id", "status", "scraped_at", "id"),
                       Index("ix_page_owner_changes", "owner_id", "status", "changed_at", "id"),
                       Index("ix_page_owner_hash", "owner_id", "content_hash"),
+                      Index("ix_page_owner_host", "owner_id", "hostname"),
                       Index("ix_page_owner_export", "owner_id", "status", "id"),
                       {"sqlite_autoincrement": True})
 
     id = Column(Integer, primary_key=True, index=True)
     url = Column(String, nullable=False)
+    hostname = Column(String(253), default=lambda ctx: stored_host(ctx.get_current_parameters()["url"]))
     title = Column(String)
     content = Column(Text)
     content_hash = Column(String(64), index=True)

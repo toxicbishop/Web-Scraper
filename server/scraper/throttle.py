@@ -11,6 +11,10 @@ _lock = threading.Lock()
 _local_expiry = {}
 
 
+class RateLimitUnavailable(RuntimeError):
+    """Temporary contention or loss of the shared request limiter."""
+
+
 def local_wait(key, delay):
     with _lock:
         now = time.monotonic()
@@ -47,7 +51,7 @@ def wait_for_domain(url, delay, *, client=None):
                     return
                 remaining = max(1, client.pttl(key)) / 1000
             except redis.RedisError as exc:
-                raise RuntimeError("Domain rate limiter unavailable") from exc
+                raise RateLimitUnavailable("Domain rate limiter unavailable") from exc
         if time.monotonic() + remaining > deadline:
-            raise RuntimeError("Timed out waiting for the domain rate limit")
+            raise RateLimitUnavailable("Timed out waiting for the domain rate limit")
         time.sleep(remaining)

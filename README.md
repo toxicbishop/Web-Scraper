@@ -59,6 +59,8 @@ python -m playwright install chromium
 
 Configure `server/.env` as above with the SQLite and eager settings from the example. Eager mode runs scrapes inside the API. Redis, a Celery worker and Beat are required for recurring jobs. To run with a standalone worker locally, set `CELERY_ALWAYS_EAGER=false` and use an absolute SQLite path or a shared PostgreSQL URL for every process.
 
+For a local connection to [Render Postgres](https://render.com/docs/postgresql-creating-connecting), set `DATABASE_URL` in `server/.env` to the **External Database URL** from the database's Connect menu. Keep this value private and out of frontend variables. The Compose stack overrides this setting with its own PostgreSQL service. Back up an existing database before starting the API because it runs migrations automatically. Use dedicated disposable services for tests.
+
 #### Installing Make (optional)
 
 - **Windows**:
@@ -127,6 +129,8 @@ celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
 ## Upgrading an existing database
 
 Back up the database and stop the old API, workers and Beat before upgrading. Start the new API first and restart the other services after its health check passes. The API runs ordered SQLAlchemy migrations for SQLite and PostgreSQL at startup. To run them separately, use the same environment and database URL as the API, then run `python -m models.migrations` from `server/`. Use an absolute SQLite path to avoid opening a different database.
+
+Revision 4 adds an indexed hostname to saved pages, backfilling existing URLs in batches of 500. The Pages domain filter accepts a host or URL and matches the host and its subdomains, ignoring ports, paths and query strings.
 
 The revision log is stored in `schema_migrations`. An SQLite write lock or PostgreSQL transaction advisory lock serializes simultaneous upgrades. The upgrade preserves page IDs, history and existing jobs. SQLite rebuilds the page table to replace the global URL constraint, so allow extra space for a copy. PostgreSQL replaces the constraint in place. The new indexes cover owner-specific jobs, pages, changes, content hashes, schedules and exports, plus job events and version lookups. To roll back, restore the backup with the previous application version.
 
@@ -210,10 +214,14 @@ The dashboard requests `?background=true` on scrape and retry so local eager mod
 |---|---|
 | `static` | Plain HTML pages — fastest, no browser overhead |
 | `playwright` | JS-rendered pages; uses stealth args and randomised UA |
-| `scroll` | Infinite-scroll feeds; scrolls until height stops growing |
+| `scroll` | Scroll the document or a selected feed until the bottom stays stable |
 | `click_through` | List views where each item must be opened for full data |
 | `crawl` | Visit linked HTML pages breadth-first, with a depth limit |
 | `pagination` | Follow successive HTML links in an ordered list of results |
+
+Browser modes check the main document's HTTP status before saving. A failed image or embedded frame does not invalidate a successful main page. The default scroll selector uses the document's scrolling element. For a nested feed, enter its CSS selector.
+
+Click-through uses the final list URL after redirects. An item that opens a new page keeps its destination URL. Inline items use a fragment based on `data-id`, `data-item-id` or `id` when available, falling back to the position in the list. Without stable identifiers, reordering can change which item a position refers to. A failed detail is logged and other items can still be saved.
 
 ### Crawling and pagination
 
@@ -237,7 +245,9 @@ The starting page is depth 0. The maximum depth is 5 and the page budget is 1–
 
 Enter the target URL and choose **Pick visually**. Choose text, name the field and click **Add field**. Use **All matches** for repeated elements or edit the generated JSON. The picker shows a read-only text preview of the starting page, limited to 150 elements and 40 nesting levels. Browser, scroll and click-through modes use the initially rendered DOM before any scrolls or clicks. The preview does not create a job or save a page.
 
-Each URL starts at version 1. A different title, normalized page text or extracted field set creates a new snapshot, even when the page reverts. Keep selectors consistent across runs to avoid configuration changes triggering alerts. Links and metadata alone do not trigger a new version. The comparison hash covers the full normalized text, while stored text is limited to 50,000 characters per version.
+Field selectors are checked when submitting a job or schedule. An invalid selector returns a field-specific error. A valid selector with no matching text returns null.
+
+Each URL starts at version 1. A different title, normalized page text or extracted field set creates a new snapshot, even when the page reverts. Keep selectors consistent across runs to avoid configuration changes triggering alerts. Links and metadata alone do not trigger a new version. The comparison hash and new snapshots include the full normalized text within the existing 2 MiB document limit. Older versions may end at 50,000 characters. A matching revisit can restore the full text of a clipped current snapshot without creating a change. Unavailable historical text cannot be reconstructed.
 
 Open **Pages** and enable **Changed pages only** to see pages with more than one version, newest change first. Expand a page and choose **Version history** to compare earlier text and fields against the current version. The highlights mark the span between matching beginnings and endings. Versions are retained until the page is deleted. Exports contain the current pages. Restart the API and workers together after upgrading. The API adds the new tables and columns at startup and existing pages become the baseline for future changes.
 
@@ -291,7 +301,7 @@ POST /export/s3       upload CSV to S3
   returns: { "bucket": "...", "key": "...", "url": "..." }
 ```
 
-The browser hands the response to its native download manager using a 60-second ticket bound to the account and export options. The ticket travels in the POST body. API clients can still use authenticated `GET /export`. Downloads and S3 uploads read batches of 100 rows in descending ID order and release the database connection between batches. Updates or deletions during the export may affect later batches. Newer IDs are excluded after the first batch.
+The browser hands the response to its native download manager using a 60-second ticket bound to the account and export options. The ticket travels in the POST body. API clients can still use authenticated `GET /export`. The page detail API, version API, JSON and full CSV include `content_truncated` to flag clipped legacy text. Markdown and the dashboard show a warning for those records. Preview CSV and S3 retain the 500-character preview. Exports read up to 8 full pages or 100 preview rows at a time in descending ID order and release the database connection between batches. Updates or deletions during the export may affect later batches. Newer IDs are excluded after the first batch.
 
 Configure AWS credentials or an IAM role and set `S3_BUCKET`. Members upload only to the configured bucket under `accounts/<account-id>/`. The administrator may also specify a bucket. Uploads stream into boto3 without a full temporary CSV. The bucket and webhook receiver are server-managed destinations. Configure their access controls separately.
 
@@ -312,9 +322,10 @@ python -m unittest discover -s server/tests -v
 pnpm run lint
 pnpm run build
 python server/e2e/dashboard.py
+python server/e2e/scraping.py
 ```
 
-The browser test runs the production build on port 18645 using simulated API responses at desktop and phone widths. Install Chromium with `python -m playwright install chromium` or set `BROWSER_CHANNEL=chrome` to use an installed Chrome browser.
+The scraping test uses a real browser with local fixture responses and a temporary SQLite database. The dashboard test runs the production build on port 18645 using simulated API responses at desktop and phone widths. Install Chromium with `python -m playwright install chromium` or set `BROWSER_CHANNEL=chrome` to use an installed Chrome browser.
 
 For the integration suite, set `SCRAPER_TEST_DATABASE` and `SCRAPER_TEST_REDIS` to dedicated test PostgreSQL and Redis URLs. Run `python -m unittest discover -s server/integration -v` in a separate process. CI starts both services automatically.
 
@@ -333,7 +344,7 @@ POST /scrape
                 fetch_with_click_through()   mode=click_through
             └── parse_html() --> { url, title, content, hash }
             └── is_low_quality()? --> reject if no title and <40 chars content
-            └── is_duplicate()? --> verify Redis hits against current SQL rows
+            └── Check current SQL rows per account, with Redis hints
             └── save_page() --> PostgreSQL
             └── mark_seen() --> Redis TTL
 
@@ -356,10 +367,10 @@ POST /export/s3
 - **Change tracking** — version history, field comparisons and optional webhook notifications
 - **Anti-detection layer** — `--disable-blink-features=AutomationControlled`, rotating User-Agent pool, randomised jitter between page actions, randomised viewport per session
 - **Data-quality gate** — results with no title and under 40 characters of content are rejected before dedup or storage; catches silent blocks, captcha redirects, and failed renders
-- **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL. Existing URLs refresh in place, including when content reverts.
+- **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL in the same account, even on a cache miss or concurrent first writes. Existing URLs refresh in place, including when content reverts.
 - **Dynamic scheduling** — celery-redbeat stores schedules in Redis; add, enable, disable, or delete without restarting the Beat process (fully manageable via the `/schedules` UI)
 - **Exports** — use `/exports` to download CSV, JSON or Markdown, or upload CSV to Amazon S3. All saved pages are included, regardless of search filters.
-- **Retry logic** — Celery retries failed scrapes up to three times at 10-second intervals. Jobs stay active during retries. No usable pages yields `skipped`. Failed dispatch returns 503 and records a failed job.
+- **Retry logic** — Celery retries temporary failures such as timeouts, HTTP 429 and server errors up to three times at 10-second intervals. Permanent errors such as HTTP 404 and oversized documents stop immediately. Jobs stay active during retries. No usable pages yields `skipped`. Failed dispatch returns 503 and records a failed job.
 - **JWT auth** — stateless token auth on all data and schedule endpoints
 - **Rate limiting** — configurable delay before each fetch in the fetcher; slowapi on the API (10 req/min on `/scrape`, 30 req/min on `/data`)
 - **Incremental scraping** — `last_seen_at` updated on re-visits; content updated in place, not duplicated

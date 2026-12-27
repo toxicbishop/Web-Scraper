@@ -37,6 +37,8 @@ function Snapshot({ page, number }: { page: PageDetail; number: number }) {
 
   return <>
     <p className="hint">Comparing v{number} from {dateTime(value.created_at)} with the current v{page.version_count}.</p>
+    {(value.content_truncated || page.content_truncated) &&
+      <p className="hint">This comparison includes truncated text. Changes beyond 50,000 characters may be missing.</p>}
     <div className="inline change-key"><del>Removed</del><ins>Added</ins></div>
     {value.title !== page.title && <Comparison before={value.title || ""} after={page.title || ""} />}
     {fields.length > 0 && <dl className="fields">

@@ -6,7 +6,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from bs4 import BeautifulSoup
 from requests import RequestException
 
-from scraper.fetcher import fetch_static_html, parse_html
+from scraper.fetcher import DocumentError, fetch_static_html, parse_html
 from scraper.security import validate_public_http_url
 
 
@@ -67,7 +67,7 @@ def traverse(url, mode, max_pages, max_depth, next_selector, selectors, report):
         try:
             final, html = fetch_static_html(current, allow_redirect=allowed)
             final = canonical(final)
-        except (RequestException, ValueError, TimeoutError, LookupError) as exc:
+        except (DocumentError, RequestException, ValueError, TimeoutError, LookupError) as exc:
             if number == 1:
                 raise
             report("running", f"Could not fetch page {number} ({type(exc).__name__})", progress)

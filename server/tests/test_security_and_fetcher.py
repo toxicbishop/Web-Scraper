@@ -107,6 +107,7 @@ class AuthHelperTests(unittest.TestCase):
 
 class FetcherSecurityAndBugfixTests(unittest.TestCase):
     def _mock_playwright(self, page):
+        page.goto.return_value.status = 200
         browser = MagicMock()
         context = MagicMock()
         context.new_page.return_value = page
@@ -122,7 +123,7 @@ class FetcherSecurityAndBugfixTests(unittest.TestCase):
         malicious_selector = 'body"); window.pwned = true; ("'
         page = MagicMock()
         page.url = "https://example.com/feed"
-        page.evaluate.side_effect = [None, 1200, None, 1200]
+        page.evaluate.return_value = [True, 1200, 600, 30]
         page.content.return_value = "<html><title>Feed</title><body><p>Hello world content here enough chars</p></body></html>"
 
         with patch("scraper.fetcher.validate_public_http_url", side_effect=lambda u, **_: u), \
@@ -140,6 +141,7 @@ class FetcherSecurityAndBugfixTests(unittest.TestCase):
         page = MagicMock()
         page.url = "https://example.com/list"
         item1, item2 = MagicMock(), MagicMock()
+        item1.get_attribute.return_value = item2.get_attribute.return_value = None
         page.query_selector_all.return_value = [item1, item2]
         page.content.side_effect = [
             "<html><title>Item 1</title><body><p>Detail one content is long enough to keep</p></body></html>",

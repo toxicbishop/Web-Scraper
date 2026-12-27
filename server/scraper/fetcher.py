@@ -1,16 +1,15 @@
-import hashlib
-import json
 import random
 import time
 import os
 from typing import Optional
-from urllib.parse import urljoin, urlsplit, urlunsplit
-from playwright.sync_api import sync_playwright
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from playwright.sync_api import Error as BrowserError, sync_playwright
 from bs4 import BeautifulSoup
+import soupsieve
 
+from scraper.content import content_digest
 from scraper.security import validate_public_http_url
 from scraper.throttle import wait_for_domain
-from celery.exceptions import SoftTimeLimitExceeded
 
 RATE_LIMIT_DELAY = float(os.getenv("RATE_LIMIT_DELAY", "1.5"))
 MAX_REDIRECTS = 5
@@ -57,13 +56,51 @@ def _attach_ssrf_guard(page) -> None:
     page.route("**/*", _handle_route)
 
 
-def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
+class DocumentError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status} loading page")
+        self.status = status
+
+
+class _BrowserDocument:
+    """Track the main document even when a click or page script navigates."""
+    def __init__(self, page):
+        self.page = page
+        self.status = None
+        page.on("response", self._observe)
+
+    def _observe(self, response):
+        if response.request.is_navigation_request() and response.frame == self.page.main_frame:
+            self.status = response.status
+
+    def check(self):
+        if self.status is not None and self.status >= 400:
+            raise DocumentError(self.status)
+
+    def load(self, url):
+        response = self.page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        if response is not None:
+            self.status = response.status
+        self.check()
+        _jitter()
+
+    def content(self):
+        html = self.page.content()
+        self.check()
+        if len(html.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("Page exceeds the 2 MiB limit")
+        return html
+
+
+def _build_item_url(base_url: str, current_url: str, idx: int, item_id=None) -> str:
     """Use navigated detail URL when changed; otherwise disambiguate modal/inline items with a fragment."""
     candidate = (current_url or "").strip()
     if candidate and candidate != base_url:
         return candidate
     parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, f"item-{idx + 1}"))
+    identity = "id-" + quote(item_id, safe="") if item_id else str(idx + 1)
+    prefix = parts.fragment + "-" if parts.fragment else ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, f"{prefix}item-{identity}"))
 
 
 # ── Standard single-page fetch (Playwright, stealth-aware) ─────────────────────
@@ -71,13 +108,6 @@ def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
 def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
     final_url, html = fetch_browser_html(url)
     return parse_html(final_url, html, selectors=selectors)
-
-
-def _browser_content(page):
-    html = page.content()
-    if len(html.encode("utf-8")) > 2 * 1024 * 1024:
-        raise ValueError("Page exceeds the 2 MiB limit")
-    return html
 
 
 def fetch_browser_html(url: str):
@@ -96,9 +126,9 @@ def fetch_browser_html(url: str):
         _attach_ssrf_guard(page)
 
         try:
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            _jitter()
-            html = _browser_content(page)
+            document = _BrowserDocument(page)
+            document.load(url)
+            html = document.content()
             final_url = page.url or url
         finally:
             browser.close()
@@ -128,6 +158,8 @@ def fetch_static_html(url: str, *, allow_redirect=None):
                     raise ValueError("Redirect leaves the crawl origin")
                 current_url = validate_public_http_url(next_url)
                 continue
+            if response.status_code >= 400:
+                raise DocumentError(response.status_code)
             response.raise_for_status()
             mime = response.headers.get("Content-Type", "").split(";")[0].lower().strip()
             if mime and mime not in ("text/html", "application/xhtml+xml", "text/plain"):
@@ -155,8 +187,7 @@ def fetch_infinite_scroll(
 ) -> dict:
     """
     Repeatedly scrolls a feed container and waits for lazy-loaded content,
-    stopping early once scroll height stops growing (nothing new loaded)
-    or once max_scrolls is hit.
+    stopping after repeated stable observations at the bottom or at max_scrolls.
     """
     url = validate_public_http_url(url)
 
@@ -167,28 +198,32 @@ def fetch_infinite_scroll(
         _attach_ssrf_guard(page)
 
         try:
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            _jitter()
-
-            last_height = 0
+            document = _BrowserDocument(page)
+            document.load(url)
+            previous = None
+            stable = 0
+            scroll = """([sel, px]) => {
+                const el = sel === 'body' || sel === 'html'
+                    ? document.scrollingElement : document.querySelector(sel);
+                if (!el) return null;
+                if (px) el.scrollBy(0, px);
+                const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+                return [bottom, el.scrollHeight, el.scrollTop, bottom ? el.textContent.length : 0];
+            }"""
             for idx in range(max_scrolls):
                 if on_step:
                     on_step("Scroll", idx + 1, max_scrolls)
-                page.evaluate(
-                    "([sel, px]) => { const el = document.querySelector(sel); if (el) el.scrollBy(0, px); }",
-                    [feed_selector, scroll_pixels],
-                )
+                if page.evaluate(scroll, [feed_selector, scroll_pixels]) is None:
+                    raise ValueError("Feed selector did not match a scrollable element")
                 _jitter(1.0, 2.0)
+                current = page.evaluate(scroll, [feed_selector, 0])
+                document.check()
+                stable = stable + 1 if current and current[0] and current == previous else 0
+                if stable >= 2:
+                    break
+                previous = current
 
-                new_height = page.evaluate(
-                    "(sel) => document.querySelector(sel)?.scrollHeight || 0",
-                    feed_selector,
-                )
-                if new_height == last_height:
-                    break  # nothing new loaded, stop early
-                last_height = new_height
-
-            html = _browser_content(page)
+            html = document.content()
             final_url = page.url or url
         finally:
             browser.close()
@@ -224,38 +259,71 @@ def fetch_with_click_through(
         _attach_ssrf_guard(page)
 
         try:
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            _jitter()
-
+            document = _BrowserDocument(page)
+            document.load(url)
+            last_error = None
+            used = set()
             for idx in range(max_items):
                 items = page.query_selector_all(item_selector)
+                document.check()
+                # Reading the list also processes any redirects queued during loading.
+                list_url = page.url
                 if idx >= len(items):
                     break
                 if on_step:
                     on_step("Item", idx + 1, min(max_items, len(items)))
                 try:
-                    items[idx].click()
+                    item = items[idx]
+                    item_id = (item.get_attribute("data-id") or item.get_attribute("data-item-id")
+                               or item.get_attribute("id"))
+                    item.click()
+                    document.check()
                     page.wait_for_selector(detail_wait_selector, timeout=8000)
                     _jitter(1.0, 2.5)
 
-                    html = _browser_content(page)
-                    item_url = _build_item_url(url, page.url, idx)
+                    html = document.content()
+                    item_url = _build_item_url(list_url, page.url, idx, item_id)
+                    if item_url in used and page.url == list_url:
+                        item_url = _build_item_url(list_url, page.url, idx)
                     parsed = parse_html(item_url, html, selectors=selectors)
-                    if parsed:
+                    if item_url not in used:
                         results.append(parsed)
-                except SoftTimeLimitExceeded:
-                    raise
-                except Exception:
+                        used.add(item_url)
+                except (DocumentError, BrowserError, ValueError) as exc:
+                    last_error = exc
                     if on_step:
-                        on_step("Skipped item", idx + 1, min(max_items, len(items)))
+                        reason = str(exc) if isinstance(exc, DocumentError) else type(exc).__name__
+                        on_step(f"Skipped item ({reason})", idx + 1, min(max_items, len(items)))
 
-                if page.url != url:
-                    page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                    _jitter()
+                if page.url != list_url:
+                    document.load(list_url)
+                elif idx + 1 < min(max_items, len(items)):
+                    modal = page.locator('dialog:modal, [role="dialog"][aria-modal="true"]:visible')
+                    if modal.count():
+                        page.keyboard.press("Escape")
+                        if modal.count():
+                            document.load(list_url)
+            if not results and last_error is not None:
+                raise last_error
         finally:
             browser.close()
 
     return results
+
+
+def compile_fields(selectors):
+    compiled = {}
+    for name, selector in (selectors or {}).items():
+        key = name.strip()
+        if not key:
+            raise ValueError("Field names cannot be blank.")
+        if key in compiled:
+            raise ValueError(f"Duplicate field name: {key}.")
+        try:
+            compiled[key] = soupsieve.compile(selector.strip())
+        except (ValueError, soupsieve.SelectorSyntaxError, NotImplementedError) as exc:
+            raise ValueError(f"Invalid CSS selector for field '{key}'.") from exc
+    return compiled
 
 
 def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) -> dict:
@@ -282,34 +350,15 @@ def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) 
                 break
 
     fields: dict[str, object] = {}
-    if selectors:
-        for field_name, css_selector in selectors.items():
-            key = (field_name or "").strip()
-            sel = (css_selector or "").strip()
-            if not key or not sel:
-                continue
-            try:
-                matches = [el.get_text(separator=" ", strip=True) for el in soup.select(sel)]
-            except SoftTimeLimitExceeded:
-                raise
-            except Exception:
-                matches = []
-            matches = [m for m in matches if m]
-            if not matches:
-                fields[key] = None
-            elif len(matches) == 1:
-                fields[key] = matches[0]
-            else:
-                fields[key] = matches
+    for key, selector in compile_fields(selectors).items():
+        texts = (el.get_text(separator=" ", strip=True) for el in selector.iselect(soup))
+        matches = [text for text in texts if text]
+        fields[key] = matches[0] if len(matches) == 1 else matches or None
 
     for tag in soup(["script", "style", "nav", "footer"]):
         tag.decompose()
 
     content = soup.get_text(separator=" ", strip=True)
-    hash_input = content
-    if fields:
-        hash_input = f"{content}\n{json.dumps(fields, sort_keys=True)}"
-    content_hash = hashlib.sha256(hash_input.encode()).hexdigest()
 
     extracted: dict[str, object] = {}
     if meta_description:
@@ -322,7 +371,7 @@ def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) 
     return {
         "url": url,
         "title": title,
-        "content": content[:50000],
-        "content_hash": content_hash,
+        "content": content,
+        "content_hash": content_digest(content, fields),
         "extracted_data": extracted or None,
     }
