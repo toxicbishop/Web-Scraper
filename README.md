@@ -128,7 +128,7 @@ celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
 
 ## Upgrading an existing database
 
-Back up the database and stop the old API, workers and Beat before upgrading. Start the new API first and restart the other services after its health check passes. The API runs ordered SQLAlchemy migrations for SQLite and PostgreSQL at startup. To run them separately, use the same environment and database URL as the API, then run `python -m models.migrations` from `server/`. Use an absolute SQLite path to avoid opening a different database.
+Back up the database and stop the old API, workers and Beat before upgrading. Start the new API first and restart the other services after its health check passes. The API runs ordered SQLAlchemy migrations for SQLite and PostgreSQL at startup. To run them separately, use the same environment and database URL as the API, then run `python -m models.schema` from `server/`. Use an absolute SQLite path to avoid opening a different database.
 
 Revision 4 adds an indexed hostname to saved pages, backfilling existing URLs in batches of 500. The Pages domain filter accepts a host or URL and matches the host and its subdomains, ignoring ports, paths and query strings.
 

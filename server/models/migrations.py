@@ -2,7 +2,6 @@
 from sqlalchemy import MetaData, inspect, text
 from sqlalchemy.schema import CreateTable
 
-from models.db import Base, ScrapedPage
 from scraper.hosts import stored_host
 
 
@@ -13,8 +12,8 @@ def add_missing(conn, changes):
             conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
-def baseline(conn):
-    Base.metadata.create_all(conn)
+def baseline(conn, metadata):
+    metadata.create_all(conn)
     add_missing(conn, [
         ("scraped_pages", "extracted_data", "TEXT"),
         ("scraped_pages", "version_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -33,10 +32,10 @@ def baseline(conn):
     ])
 
 
-def rebuild_sqlite_pages(conn):
+def rebuild_sqlite_pages(conn, metadata):
     # SQLite cannot drop a UNIQUE constraint in place. Rebuild within the
     # migration transaction, retaining IDs used by events and revisions.
-    old = ScrapedPage.__table__
+    old = metadata.tables["scraped_pages"]
     columns = {c["name"] for c in inspect(conn).get_columns(old.name)}
     extra = columns - set(old.columns.keys())
     if extra:
@@ -55,7 +54,7 @@ def rebuild_sqlite_pages(conn):
         conn.exec_driver_sql(sql)
 
 
-def ownership(conn):
+def ownership(conn, metadata):
     add_missing(conn, [(table, "owner_id", "VARCHAR(32) NOT NULL DEFAULT 'primary'")
                        for table in ("scraped_pages", "scrape_jobs", "scheduled_scrapes")])
     inspector = inspect(conn)
@@ -67,21 +66,21 @@ def ownership(conn):
         if constraint["column_names"] != ["url"]:
             continue
         if conn.dialect.name == "sqlite":
-            rebuild_sqlite_pages(conn)
+            rebuild_sqlite_pages(conn, metadata)
             break
         conn.exec_driver_sql("ALTER TABLE scraped_pages DROP CONSTRAINT " + quote(constraint["name"]))
 
 
-def indexes(conn):
+def indexes(conn, metadata):
     inspector = inspect(conn)
-    for table in Base.metadata.sorted_tables:
+    for table in metadata.sorted_tables:
         columns = {c["name"] for c in inspector.get_columns(table.name)}
         for index in table.indexes:
             if set(index.columns.keys()) <= columns:
                 index.create(conn, checkfirst=True)
 
 
-def page_hostnames(conn):
+def page_hostnames(conn, metadata):
     add_missing(conn, [("scraped_pages", "hostname", "VARCHAR(253)")])
     if "url" not in {c["name"] for c in inspect(conn).get_columns("scraped_pages")}:
         return  # Very early, title-only records have no host to backfill.
@@ -96,13 +95,13 @@ def page_hostnames(conn):
         conn.execute(text("UPDATE scraped_pages SET hostname = :host WHERE id = :id"),
                      [{"id": row.id, "host": stored_host(row.url)} for row in rows])
         cursor = rows[-1].id
-    indexes(conn)
+    indexes(conn, metadata)
 
 
 REVISIONS = (baseline, ownership, indexes, page_hostnames)
 
 
-def upgrade(engine):
+def upgrade(engine, metadata):
     with engine.begin() as conn:
         if conn.dialect.name == "sqlite":
             conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -116,12 +115,6 @@ def upgrade(engine):
             raise RuntimeError("Incompatible database revision history")
         for version, action in enumerate(REVISIONS, start=1):
             if version > len(applied):
-                action(conn)
+                action(conn, metadata)
                 conn.execute(text("INSERT INTO schema_migrations(version, name) VALUES (:v, :n)"),
                              {"v": version, "n": action.__name__})
-
-
-if __name__ == "__main__":
-    from models.db import engine
-    upgrade(engine)
-    print(f"Schema at revision {len(REVISIONS)}")

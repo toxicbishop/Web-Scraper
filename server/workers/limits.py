@@ -41,7 +41,7 @@ def fail_interrupted_job(job_id, message):
             notify_on = json.loads(job.options_json or "{}").get("notify_on")
         notify_job(job_id, notify_on)
     except JobStopped:
-        pass
+        return
     except Exception:
         logger.exception("Could not record an interrupted scrape for job %s", job_id)
 

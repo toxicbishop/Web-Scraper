@@ -199,7 +199,7 @@ class ScalabilityTests(ScraperTestCase):
         redirect = Mock(status_code=302, headers={"location": "/more"})
         page = Mock(status_code=200, headers={}, encoding="utf-8")
         page.iter_content.return_value = [b"<title>Final</title>"]
-        with patch("requests.get", side_effect=[redirect, page]), patch.object(fetcher, "wait_for_domain") as wait:
+        with patch("scraper.fetcher.public_get", side_effect=[redirect, page]), patch.object(fetcher, "wait_for_domain") as wait:
             fetcher.fetch_page_static(URL)
             view = Mock()
             fetcher._attach_ssrf_guard(view)

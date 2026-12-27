@@ -5,7 +5,7 @@ import json
 import logging
 import os
 
-import requests
+from scraper.transport import public_post
 
 from models import db as database
 from models.db import JobEvent, PageVersion, ScrapeJob, ScrapedPage
@@ -22,8 +22,7 @@ def deliver(payload):
     if secret:
         digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         headers["X-Scraper-Signature"] = "sha256=" + digest
-    response = requests.post(url, data=body, headers=headers, timeout=(3, 5),
-                             allow_redirects=False, stream=True)
+    response = public_post(url, data=body, headers=headers, timeout=(3, 5), stream=True)
     try:
         return 200 <= response.status_code < 300
     finally:

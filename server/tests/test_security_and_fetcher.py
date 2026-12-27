@@ -196,12 +196,11 @@ class FetcherSecurityAndBugfixTests(unittest.TestCase):
         redirect_resp = MagicMock(status_code=302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
         with patch("scraper.security.socket.getaddrinfo", return_value=fake_addrinfo), \
-             patch("requests.get", return_value=redirect_resp) as mock_get, \
+             patch("scraper.fetcher.public_get", return_value=redirect_resp) as mock_get, \
              patch("scraper.fetcher.RATE_LIMIT_DELAY", 0):
             with self.assertRaises(ValueError):
                 fetcher.fetch_page_static("https://example.com/redirect")
             mock_get.assert_called_once()
-            self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
 
 
 class ApiEndpointSecurityTests(unittest.TestCase):

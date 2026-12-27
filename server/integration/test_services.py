@@ -140,9 +140,10 @@ class ServiceTests(unittest.TestCase):
                     return result
                 time.sleep(0.15)
             self.fail(f"Job {job_id} did not finish")
+            return None
 
         with patch.dict(os.environ, WEBHOOK_URL="https://93.184.216.34/events"), \
-                patch("requests.get", side_effect=serve), patch("requests.post", side_effect=receive), \
+                patch("scraper.fetcher.public_get", side_effect=serve), patch("pipeline.notifications.public_post", side_effect=receive), \
                 patch("scraper.fetcher.RATE_LIMIT_DELAY", 0), \
                 start_worker(app, pool="solo", perform_ping_check=False, concurrency=1):
             first = self.client.post("/api/scrape", json={
@@ -183,6 +184,7 @@ class ServiceTests(unittest.TestCase):
     def test_upgrade_previous_postgres_schema(self):
         from sqlalchemy import create_engine, make_url
         from models.migrations import upgrade
+        from models.db import Base
         schema = "migration_" + uuid4().hex
         test_url = make_url(os.environ["SCRAPER_TEST_DATABASE"]).set(drivername="postgresql+psycopg2")
         engine = create_engine(test_url, connect_args={"options": "-csearch_path=" + schema})
@@ -195,7 +197,7 @@ class ServiceTests(unittest.TestCase):
             conn.exec_driver_sql("INSERT INTO scraped_pages(url,title) VALUES ('https://example.org','Original')")
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(upgrade, [engine, engine]))
+                list(pool.map(lambda e: upgrade(e, Base.metadata), [engine, engine]))
             with engine.begin() as conn:
                 self.assertEqual(tuple(conn.exec_driver_sql("SELECT title,owner_id FROM scraped_pages").one()),
                                  ("Original", "primary"))

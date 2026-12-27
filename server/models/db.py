@@ -161,7 +161,7 @@ class ScheduledScrape(Owned, Base):
 
 def init_db():
     from models.migrations import upgrade
-    upgrade(engine)
+    upgrade(engine, Base.metadata)
 
 
 def get_db():

@@ -18,7 +18,7 @@ class AdvancedTests(ScraperTestCase):
         self.enterContext(patch.dict(os.environ, WEBHOOK_URL="", WEBHOOK_SECRET=""))
         self.enterContext(patch("scraper.fetcher.time.sleep"))
         self.enterContext(patch("scraper.fetcher.RATE_LIMIT_DELAY", 0))
-        self.get = self.enterContext(patch("requests.get", side_effect=self.html))
+        self.get = self.enterContext(patch("scraper.fetcher.public_get", side_effect=self.html))
         self.site = {URL: "<title>Index</title>"}
 
     def html(self, url, **kwargs):
@@ -177,7 +177,7 @@ class AdvancedTests(ScraperTestCase):
 
     def test_only_final_failure_sends_a_notification(self):
         self.site[URL] = TimeoutError()
-        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("requests.post", return_value=Mock(status_code=200)) as send:
+        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("pipeline.notifications.public_post", return_value=Mock(status_code=200)) as send:
             job = self.scrape(notify_on="finished")
             self.assertEqual(job["status"], "failed")
             send.assert_called_once()
@@ -210,7 +210,7 @@ class AdvancedTests(ScraperTestCase):
     def test_schedule_retry_and_signed_changes_notification(self):
         options = dict(mode="pagination", next_selector=".more", max_pages=3, notify_on="changes")
         with patch.dict(os.environ, WEBHOOK_URL=HOOK, WEBHOOK_SECRET="key"), \
-                patch("requests.post", return_value=Mock(status_code=204)) as post, \
+                patch("pipeline.notifications.public_post", return_value=Mock(status_code=204)) as post, \
                 patch("scheduler.manager.RedBeatSchedulerEntry.save"):
             schedule = self.schedule(**options)
             self.assertEqual(schedule.status_code, 200, schedule.text)
@@ -224,7 +224,6 @@ class AdvancedTests(ScraperTestCase):
             self.assertEqual(retried["webhook_status"], "delivered")
             post.assert_called_once()
             kw = post.call_args.kwargs
-            self.assertFalse(kw["allow_redirects"])
             self.assertEqual(kw["headers"]["X-Scraper-Signature"],
                              "sha256=" + hmac.new(b"key", kw["data"], hashlib.sha256).hexdigest())
             body = json.loads(kw["data"])
@@ -236,7 +235,7 @@ class AdvancedTests(ScraperTestCase):
                 self.assertEqual(json.loads(saved)["next_selector"], ".more")
 
     def test_webhook_failure_does_not_retry_scrape_or_disclose_destination(self):
-        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("requests.post", side_effect=TimeoutError(HOOK)) as post:
+        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("pipeline.notifications.public_post", side_effect=TimeoutError(HOOK)) as post:
             job = self.scrape(notify_on="finished")
             post.assert_called_once()
         self.assertEqual(self.get.call_count, 1)
@@ -246,12 +245,11 @@ class AdvancedTests(ScraperTestCase):
         self.assertTrue(any("webhook delivery failed" in e["message"].lower() for e in job["events"]))
 
     def test_webhook_does_not_follow_redirect_or_contact_private_host(self):
-        with patch.dict(os.environ, WEBHOOK_URL="https://127.0.0.1/"), patch("requests.post") as post:
+        with patch.dict(os.environ, WEBHOOK_URL="https://127.0.0.1/"), patch("pipeline.notifications.public_post") as post:
             self.assertEqual(self.schedule(notify_on="finished").status_code, 400)
             post.assert_not_called()
-        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("requests.post", return_value=Mock(status_code=302)) as post:
+        with patch.dict(os.environ, WEBHOOK_URL=HOOK), patch("pipeline.notifications.public_post", return_value=Mock(status_code=302)) as post:
             job_id = self.enqueue(notify_on="finished")
             self.client.post(f"/api/jobs/{job_id}/cancel")
             post.assert_called_once()
-            self.assertFalse(post.call_args.kwargs["allow_redirects"])
             self.assertEqual(json.loads(post.call_args.kwargs["data"])["status"], "cancelled")

@@ -1,18 +1,57 @@
 """Real browser + worker + SQLite. Only the site's HTTP responses are fixtures."""
 import os
+import socket
 import sys
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from playwright.sync_api import BrowserType
+from playwright.sync_api import BrowserType, Error as BrowserError, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from test_reliability import ScraperTestCase
+from scraper.browser_proxy import public_proxy
+from scraper.fetcher import PROXY_ARGS
 
 ROOT = "https://example.org"
+
+
+class BrowserProxyTests(unittest.TestCase):
+    def test_proxy_pins_public_host_and_blocks_loopback(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<title>Proxy fixture</title>")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", server.server_address)
+        try:
+            with patch("scraper.browser_proxy.public_addresses", return_value=[address]), \
+                    public_proxy() as proxy, sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel=os.getenv("BROWSER_CHANNEL"), headless=True,
+                    args=PROXY_ARGS, proxy={"server": proxy, "bypass": "<-loopback>"})
+                try:
+                    page = browser.new_page()
+                    page.goto("http://example.org/")
+                    self.assertEqual(page.title(), "Proxy fixture")
+                    with self.assertRaisesRegex(BrowserError, "ERR_HTTP_RESPONSE_CODE_FAILURE"):
+                        page.goto(f"http://127.0.0.1:{server.server_port}/")
+                finally:
+                    browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 class BrowserScrapeTests(ScraperTestCase):
@@ -31,7 +70,7 @@ class BrowserScrapeTests(ScraperTestCase):
 
         self.enterContext(patch.object(BrowserType, "launch", new=launch_fixture))
         self.enterContext(patch("scraper.fetcher._attach_ssrf_guard", lambda page: page.route("**/*", serve)))
-        self.enterContext(patch("scraper.fetcher._jitter", lambda *args: time.sleep(0.12)))
+        self.enterContext(patch("scraper.fetcher._jitter", lambda *args: time.sleep(0.25)))
         self.enterContext(patch.dict(os.environ, WEBHOOK_URL=ROOT + "/notify"))
         self.deliveries = []
         self.enterContext(patch("pipeline.notifications.deliver", side_effect=self.deliveries.append))

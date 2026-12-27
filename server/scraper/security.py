@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 
 _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
 _BLOCKED_SUFFIXES = (".localhost", ".local", ".internal")
+_TRANSLATION_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -12,7 +13,21 @@ def _is_public_ip(ip_str: str) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped or addr.sixtofour or addr.teredo or any(addr in net for net in _TRANSLATION_NETWORKS):
+            return False
     return addr.is_global and not addr.is_multicast
+
+
+def public_addresses(hostname, port):
+    """Resolve once and return only verified socket addresses for connection."""
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve target host") from exc
+    if not infos or any(not _is_public_ip(info[4][0].split("%", 1)[0]) for info in infos):
+        raise ValueError("Target resolves to a non-public IP address")
+    return infos
 
 
 def validate_public_http_url(raw_url: str, *, resolve_dns: bool = True) -> str:
@@ -23,17 +38,25 @@ def validate_public_http_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     url = (raw_url or "").strip()
     if not url:
         raise ValueError("URL is required")
+    if any(ord(char) < 32 or ord(char) == 127 for char in url) or "\\" in url:
+        raise ValueError("URL contains invalid characters")
 
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError("Only http and https URLs are allowed")
 
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("URLs with embedded credentials are not allowed")
 
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise ValueError("URL must include a valid hostname")
+    try:
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("Invalid target port") from exc
+    if "%" in hostname or not 1 <= port <= 65535:
+        raise ValueError("Invalid target hostname or port")
 
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(_BLOCKED_SUFFIXES):
         raise ValueError("Target host is not allowed")
@@ -50,20 +73,6 @@ def validate_public_http_url(raw_url: str, *, resolve_dns: bool = True) -> str:
         return url
 
     if resolve_dns:
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-        try:
-            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            raise ValueError(f"Could not resolve target host: {hostname}") from exc
-
-        if not infos:
-            raise ValueError(f"Could not resolve target host: {hostname}")
-
-        for info in infos:
-            resolved_ip = info[4][0]
-            # Strip IPv6 scope ID if present (e.g. fe80::1%eth0)
-            resolved_ip = resolved_ip.split("%", 1)[0]
-            if not _is_public_ip(resolved_ip):
-                raise ValueError("Target resolves to a non-public IP address")
+        public_addresses(hostname, port)
 
     return url

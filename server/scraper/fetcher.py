@@ -9,6 +9,8 @@ import soupsieve
 
 from scraper.content import content_digest
 from scraper.security import validate_public_http_url
+from scraper.transport import public_get
+from scraper.browser_proxy import public_proxy
 from scraper.throttle import wait_for_domain
 
 RATE_LIMIT_DELAY = float(os.getenv("RATE_LIMIT_DELAY", "1.5"))
@@ -25,6 +27,8 @@ USER_AGENTS = [
 # Launch args that hide the automation flag Playwright/Selenium set by default.
 # Sites that fingerprint navigator.webdriver or CDP artifacts check for exactly this.
 STEALTH_ARGS = ["--disable-blink-features=AutomationControlled"]
+PROXY_ARGS = ["--proxy-bypass-list=<-loopback>", "--disable-quic",
+              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
 
 
 def _jitter(low: float = 0.8, high: float = 2.2):
@@ -113,9 +117,11 @@ def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
 def fetch_browser_html(url: str):
     url = validate_public_http_url(url)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
+    with sync_playwright() as p, public_proxy() as proxy:
+        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS + PROXY_ARGS,
+                                    proxy={"server": proxy, "bypass": "<-loopback>"})
         context = browser.new_context(
+            service_workers="block",
             user_agent=_random_ua(),
             viewport={
                 "width": random.randint(1600, 1920),
@@ -142,15 +148,13 @@ def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> d
 
 
 def fetch_static_html(url: str, *, allow_redirect=None):
-    import requests
-
     current_url = validate_public_http_url(url)
 
     headers = {"User-Agent": _random_ua()}
     response = None
     for _ in range(MAX_REDIRECTS + 1):
         wait_for_domain(current_url, RATE_LIMIT_DELAY)
-        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False, stream=True)
+        response = public_get(current_url, headers=headers, timeout=15, stream=True)
         try:
             if 300 <= response.status_code < 400 and "location" in response.headers:
                 next_url = urljoin(current_url, response.headers["location"])
@@ -191,9 +195,10 @@ def fetch_infinite_scroll(
     """
     url = validate_public_http_url(url)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
-        context = browser.new_context(user_agent=_random_ua())
+    with sync_playwright() as p, public_proxy() as proxy:
+        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS + PROXY_ARGS,
+                                    proxy={"server": proxy, "bypass": "<-loopback>"})
+        context = browser.new_context(user_agent=_random_ua(), service_workers="block")
         page = context.new_page()
         _attach_ssrf_guard(page)
 
@@ -252,9 +257,10 @@ def fetch_with_click_through(
     url = validate_public_http_url(url)
     results: list[dict] = []
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
-        context = browser.new_context(user_agent=_random_ua())
+    with sync_playwright() as p, public_proxy() as proxy:
+        browser = p.chromium.launch(headless=True, args=STEALTH_ARGS + PROXY_ARGS,
+                                    proxy={"server": proxy, "bypass": "<-loopback>"})
+        context = browser.new_context(user_agent=_random_ua(), service_workers="block")
         page = context.new_page()
         _attach_ssrf_guard(page)
 

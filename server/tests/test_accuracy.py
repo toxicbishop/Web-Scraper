@@ -25,7 +25,7 @@ class AccuracyTests(ScraperTestCase):
                     response._content_consumed = True
                     return response
 
-                with patch("requests.get", side_effect=reply):
+                with patch("scraper.fetcher.public_get", side_effect=reply):
                     job = self.client.post("/api/scrape", json={"url": URL}).json()
                 self.assertEqual(job["status"], "failed")
                 events = self.client.get(f"/api/status/{job['job_id']}").json()["events"]
