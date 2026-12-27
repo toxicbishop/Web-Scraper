@@ -11,6 +11,7 @@ name: Deploy to EC2
 #   EC2_PORT         SSH port (default: 22)
 #   EC2_APP_DIR      Path to the cloned repo on the EC2 host (default: /opt/web-scraper)
 #   EC2_KNOWN_HOSTS  Output of `ssh-keyscan -H <host>` to pin host key verification
+#   USE_RENDER_DATABASE  Set to true to use DATABASE_URL from server/.env
 #
 # Prerequisites on the EC2 instance:
 #   - Docker Engine + Docker Compose plugin (v2.30+ for raw env_file support)
@@ -67,6 +68,7 @@ jobs:
           EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
           DEPLOY_REF: ${{ inputs.ref || 'master' }}
           DEPLOY_FRONTEND: ${{ inputs.deploy_frontend != false && 'true' || 'false' }}
+          USE_RENDER_DATABASE: ${{ vars.USE_RENDER_DATABASE || 'false' }}
         run: |
           set -euo pipefail
 
@@ -108,11 +110,14 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
             "${EC2_USER}@${EC2_HOST}" \
-            bash -s -- "$EC2_APP_DIR" "$DEPLOY_REF" "$DEPLOY_FRONTEND" <<'EOF'
+            bash -s -- "$EC2_APP_DIR" "$DEPLOY_REF" "$DEPLOY_FRONTEND" "$USE_RENDER_DATABASE" <<'EOF'
           set -euo pipefail
           APP_DIR="$1"
           DEPLOY_REF="$2"
           DEPLOY_FRONTEND="$3"
+          if [ "$4" = "true" ]; then
+            export COMPOSE_FILE=docker-compose.yml:compose.render.yml
+          fi
 
           cd "$APP_DIR"
 

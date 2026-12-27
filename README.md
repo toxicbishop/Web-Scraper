@@ -41,6 +41,8 @@ Put the generated value in `SECRET_KEY` in `server/.env`. Set `AUTH_USERNAME` an
 docker compose up --build
 ```
 
+The frontend container runs the production Next.js server and proxies `/api` to the API container. Put a TLS reverse proxy in front of the loopback-bound ports for a public deployment. Set `PUBLIC_FRONTEND_ORIGIN` to the public frontend origin when needed.
+
 | Service | URL |
 |---|---|
 | API | http://localhost:8000 |
@@ -60,6 +62,22 @@ python -m playwright install chromium
 Configure `server/.env` as above with the SQLite and eager settings from the example. Eager mode runs scrapes inside the API. Redis, a Celery worker and Beat are required for recurring jobs. To run with a standalone worker locally, set `CELERY_ALWAYS_EAGER=false` and use an absolute SQLite path or a shared PostgreSQL URL for every process.
 
 For a local connection to [Render Postgres](https://render.com/docs/postgresql-creating-connecting), set `DATABASE_URL` in `server/.env` to the **External Database URL** from the database's Connect menu. Keep this value private and out of frontend variables. The Compose stack overrides this setting with its own PostgreSQL service. Back up an existing database before starting the API because it runs migrations automatically. Use dedicated disposable services for tests.
+
+To use the configured Render database with Docker, explicitly select the override below. The API, worker and Beat then read `DATABASE_URL` from `server/.env`, and the local PostgreSQL service is not started.
+
+```bash
+docker compose -f docker-compose.yml -f compose.render.yml up -d --build --wait
+```
+
+The worker also receives the server environment file for webhook delivery and worker settings. Restrict access to that file on the host. Before starting against Render, back up the database and confirm the migration is intended for that database.
+
+To check a running deployment, set `SMOKE_USERNAME` and `SMOKE_PASSWORD` in the shell and run the following command. It checks authentication, service health and the frontend proxy without modifying data.
+
+```bash
+python server/integration/stack_smoke.py --api http://127.0.0.1:8000 --frontend http://127.0.0.1:3000
+```
+
+Add `--exercise-schedule` to create, pause, resume and delete a test schedule. Add `--target https://your-public-test-site.example/` to submit a real scrape and wait for completion. This creates a job and may save pages. CI exercises the schedule lifecycle against disposable containers.
 
 #### Installing Make (optional)
 

@@ -89,3 +89,29 @@ jobs:
           SCRAPER_TEST_DATABASE: postgresql://scraper:scraper@127.0.0.1:5432/scraper_test
           SCRAPER_TEST_REDIS: redis://127.0.0.1:6379/0
         run: python -m unittest discover -s server/integration -v
+
+  stack:
+    name: Docker stack smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure disposable stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 24)"
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$secret"
+          printf 'SECRET_KEY=%s\nAUTH_USERNAME=smoke\nAUTH_PASSWORD=%s\n' "$secret" "$password" > "$RUNNER_TEMP/scraper-ci.env"
+          echo "SERVER_ENV_FILE=$RUNNER_TEMP/scraper-ci.env" >> "$GITHUB_ENV"
+          echo "COMPOSE_PROJECT_NAME=scraper-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+          echo "SMOKE_USERNAME=smoke" >> "$GITHUB_ENV"
+          echo "SMOKE_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: Start isolated services
+        run: docker compose up -d --build --wait
+      - name: Check services and schedule lifecycle
+        run: python server/integration/stack_smoke.py --api http://127.0.0.1:8000 --frontend http://127.0.0.1:3000 --exercise-schedule
+      - name: Remove disposable stack
+        if: always()
+        run: docker compose down --volumes --remove-orphans
