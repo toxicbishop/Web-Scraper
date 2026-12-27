@@ -1,7 +1,12 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  ...(process.env.NEXT_STANDALONE === "true" ? { output: "standalone" } : {}),
   async rewrites() {
+    const internalApi = process.env.API_INTERNAL_URL?.replace(/\/$/, "");
+    if (internalApi) {
+      return [{ source: "/api/:path*", destination: `${internalApi}/api/:path*` }];
+    }
     if (
       process.env.NODE_ENV === "development" &&
       !process.env.VERCEL &&

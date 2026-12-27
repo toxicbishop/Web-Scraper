@@ -1,0 +1,20 @@
+# Opt in with docker compose -f docker-compose.yml -f compose.render.yml.
+# DATABASE_URL is read from the raw server env file on every backend service.
+services:
+  postgres:
+    profiles: ["local-postgres"]
+  api:
+    environment:
+      DATABASE_URL: !reset null
+    depends_on: !override
+      redis:
+        condition: service_healthy
+  worker:
+    environment:
+      DATABASE_URL: !reset null
+  beat:
+    env_file:
+      - path: ${SERVER_ENV_FILE:-./server/.env}
+        format: raw
+    environment:
+      DATABASE_URL: !reset null

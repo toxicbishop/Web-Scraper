@@ -90,11 +90,11 @@ class ScalabilityTests(ScraperTestCase):
         self.assertEqual(self.client.patch(f"/api/schedules/{other_id}?enabled=false").status_code, 404)
         with patch("scraper.fetcher.fetch_page_static", return_value={
                 "url": URL, "title": "Scheduled", "content": "Member", "content_hash": "member"}):
-            self.tasks.run_scheduled_scrape.run(other_id)
+            self.run_schedule(other_id)
         self.assertEqual(self.client.get("/api/stats", headers=headers).json()["total_pages"], 1)
         self.assertEqual(self.client.get("/api/stats").json()["total_jobs"], 0)
         self.client.patch(f"/api/accounts/{account}", json={"enabled": False})
-        self.assertEqual(self.tasks.run_scheduled_scrape.run(other_id)["status"], "skipped")
+        self.assertEqual(self.run_schedule(other_id)["status"], "skipped")
 
     def test_upgrade_legacy_unique_url_and_indexes(self):
         engine = create_engine("sqlite://")

@@ -3,6 +3,7 @@ from sqlalchemy import MetaData, inspect, text
 from sqlalchemy.schema import CreateTable
 
 from scraper.hosts import stored_host
+from uuid import uuid4
 
 
 def add_missing(conn, changes):
@@ -98,7 +99,18 @@ def page_hostnames(conn, metadata):
     indexes(conn, metadata)
 
 
-REVISIONS = (baseline, ownership, indexes, page_hostnames)
+def recovery_columns(conn, metadata):
+    add_missing(conn, [("scrape_jobs", "published_at", "TIMESTAMP"),
+                       ("scrape_jobs", "lease_until", "TIMESTAMP"),
+                       ("scrape_jobs", "lease_token", "VARCHAR(32)"),
+                       ("scrape_jobs", "recovery_count", "INTEGER NOT NULL DEFAULT 0"),
+                       ("scheduled_scrapes", "generation", "VARCHAR(32)")])
+    ids = conn.execute(text("SELECT id FROM scheduled_scrapes WHERE generation IS NULL")).scalars().all()
+    for id in ids:
+        conn.execute(text("UPDATE scheduled_scrapes SET generation=:g WHERE id=:id"), {"g": uuid4().hex, "id": id})
+
+
+REVISIONS = (baseline, ownership, indexes, page_hostnames, recovery_columns)
 
 
 def upgrade(engine, metadata):

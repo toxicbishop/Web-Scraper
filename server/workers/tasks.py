@@ -1,6 +1,8 @@
 import json
 import os
+from datetime import timedelta
 from uuid import uuid4
+from sqlalchemy import or_, update
 from celery import Celery
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from celery.signals import worker_process_init
@@ -8,7 +10,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 from models.db import Account, PRIMARY, SessionLocal, ScrapeJob, ScheduledScrape, utcnow
-from models.jobs import ACTIVE, transition, JobStopped
+from models.jobs import ACTIVE, transition, JobStopped, worker_lease
 from pipeline.notifications import notify_job
 from scraper.throttle import RateLimitUnavailable
 from workers import limits
@@ -46,6 +48,9 @@ app.conf.update(
     task_soft_time_limit=limits.SOFT_SECONDS,
     task_time_limit=limits.HARD_SECONDS,
     worker_send_task_events=True,
+    beat_schedule={"recover-and-reconcile": {
+        "task": "workers.tasks.maintain_reliability", "schedule": 30.0,
+    }},
     # RedBeat: Redis-backed dynamic schedule store. Entries can be added/removed
     # at runtime (via scheduler/manager.py) without restarting the beat process —
     # that's what makes this "dynamic" rather than a static celeryconfig schedule.
@@ -96,6 +101,7 @@ def dispatch_scrape(db, url, mode, *, owner_id, retry_of=None, background_tasks=
         raise DispatchError(message) from exc
 
     job.celery_task_id = task.id
+    job.published_at = utcnow()
     db.commit()
     db.refresh(job)
     return job
@@ -115,8 +121,7 @@ def retryable(exc):
                             requests.exceptions.ChunkedEncodingError, RateLimitUnavailable, OperationalError))
 
 
-@app.task(bind=True, base=limits.ScrapeTask, max_retries=3, default_retry_delay=10)
-def scrape_url(
+def _run_scrape(
     self,
     url: str,
     job_id: int = None,
@@ -206,7 +211,10 @@ def scrape_url(
     except JobStopped:
         return {"status": "cancelled"}
     except SoftTimeLimitExceeded:
-        limits.fail_interrupted_job(job_id, "Worker soft time limit reached")
+        try:
+            record("failed", "Worker soft time limit reached", error="Worker soft time limit reached")
+        except JobStopped:
+            return {"status": "cancelled"}
         return {"status": "failed"}
     except Exception as exc:
         try:
@@ -226,8 +234,86 @@ def scrape_url(
             return {"status": "cancelled"}
 
 
+def claim_job(job_id):
+    token = uuid4().hex
+    now = utcnow()
+    with SessionLocal.begin() as db:
+        claimed = db.execute(update(ScrapeJob).where(
+            ScrapeJob.id == job_id, ScrapeJob.status.in_(ACTIVE),
+            or_(ScrapeJob.lease_token.is_(None), ScrapeJob.lease_until <= now),
+        ).values(lease_token=token, lease_until=now + timedelta(seconds=limits.HARD_SECONDS + 60))
+          .returning(ScrapeJob.id)).scalar_one_or_none()
+    return token if claimed is not None else None
+
+
+@app.task(bind=True, base=limits.ScrapeTask, max_retries=3, default_retry_delay=10)
+def scrape_url(self, url, job_id=None, **options):
+    if job_id is None:
+        return _run_scrape(self, url, job_id=None, **options)
+    lease = claim_job(job_id)
+    if not lease:
+        with SessionLocal() as db:
+            job = db.get(ScrapeJob, job_id)
+            if not job or job.status not in ACTIVE:
+                return {"status": "cancelled"}
+        return {"status": "duplicate"}
+    context = worker_lease.set(lease)
+    try:
+        return _run_scrape(self, url, job_id=job_id, **options)
+    finally:
+        worker_lease.reset(context)
+
+
 @app.task
-def run_scheduled_scrape(schedule_id: int):
+def maintain_reliability():
+    """Recover unpublished messages and expired worker leases, then repair Beat."""
+    from scheduler.manager import reconcile_schedules
+    now = utcnow()
+    with SessionLocal.begin() as db:
+        expired = db.query(ScrapeJob).filter(or_(
+            (ScrapeJob.status == "running") & or_(ScrapeJob.lease_until.is_(None), ScrapeJob.lease_until <= now),
+            (ScrapeJob.status == "retrying") & or_(ScrapeJob.published_at.is_(None),
+                ScrapeJob.published_at < now - timedelta(minutes=2)),
+            (ScrapeJob.status == "queued") & (ScrapeJob.lease_until <= now),
+        )).with_for_update(skip_locked=True).limit(100).all()
+        for job in expired:
+            job.recovery_count += 1
+            if job.recovery_count > 3:
+                transition(db, job.id, "failed", "Worker recovery limit reached", error="Worker recovery limit reached")
+            else:
+                transition(db, job.id, "queued", "Recovering interrupted job")
+                job.published_at = None
+        ids = db.query(ScrapeJob.id).filter(
+            ScrapeJob.status == "queued",
+            ScrapeJob.lease_token.is_(None),
+            or_(ScrapeJob.published_at.is_(None),
+                ScrapeJob.published_at < now - timedelta(minutes=2)),
+        ).limit(100).all()
+    for (job_id,) in ids:
+        with SessionLocal() as db:
+            reserved = db.execute(update(ScrapeJob).where(
+                ScrapeJob.id == job_id, ScrapeJob.status == "queued", ScrapeJob.lease_token.is_(None),
+                or_(ScrapeJob.published_at.is_(None), ScrapeJob.published_at < now - timedelta(minutes=2)),
+            ).values(published_at=now).returning(ScrapeJob.id)).scalar_one_or_none()
+            db.commit()
+            if reserved is None:
+                continue
+            job = db.get(ScrapeJob, job_id)
+            if not job or job.status != "queued":
+                continue
+            try:
+                options = json.loads(job.options_json or "{}")
+                scrape_url.delay(job.url, job_id=job.id, mode=job.mode or "static", **options)
+            except Exception:
+                db.rollback()  # Leave the intent available for the next pass.
+                db.execute(update(ScrapeJob).where(ScrapeJob.id == job_id,
+                    ScrapeJob.status == "queued", ScrapeJob.published_at == now).values(published_at=None))
+                db.commit()
+    reconcile_schedules()
+
+
+@app.task
+def run_scheduled_scrape(schedule_id: int, generation=None):
     """
     Fired by RedBeat on the configured cron. Creates a fresh ScrapeJob row
     (so it shows up in the normal job history/UI) then delegates to scrape_url,
@@ -235,8 +321,8 @@ def run_scheduled_scrape(schedule_id: int):
     """
     db = SessionLocal()
     try:
-        schedule = db.query(ScheduledScrape).filter_by(id=schedule_id).first()
-        if not schedule or not schedule.enabled:
+        schedule = db.query(ScheduledScrape).filter_by(id=schedule_id).with_for_update().first()
+        if not schedule or not schedule.enabled or generation != schedule.generation:
             return {"status": "skipped", "reason": "schedule missing or disabled"}
         if schedule.owner_id != PRIMARY and not db.query(Account.id).filter_by(
                 id=schedule.owner_id, enabled=True).first():

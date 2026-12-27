@@ -95,6 +95,10 @@ class ScrapeJob(Owned, Base):
 
     id = Column(Integer, primary_key=True, index=True)
     celery_task_id = Column(String, unique=True)
+    published_at = Column(DateTime)
+    lease_until = Column(DateTime)
+    lease_token = Column(String(32))
+    recovery_count = Column(Integer, nullable=False, default=0, server_default="0")
     url = Column(String, nullable=False)
     mode = Column(String, default="static")
     status = Column(String, default="queued")
@@ -133,6 +137,7 @@ class ScheduledScrape(Owned, Base):
     __table_args__ = (Index("ix_schedule_owner_enabled", "owner_id", "enabled"),)
 
     id = Column(Integer, primary_key=True, index=True)
+    generation = Column(String(32), nullable=False, default=lambda: uuid4().hex)
     url = Column(String, nullable=False)
     mode = Column(String, default="static")
 

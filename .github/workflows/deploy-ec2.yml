@@ -79,6 +79,10 @@ jobs:
             echo "::error::DEPLOY_REF contains unsupported characters."
             exit 1
           fi
+          if [[ "$DEPLOY_REF" == -* ]] || ! [[ "$EC2_APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Use an absolute application directory and a branch name without a leading dash."
+            exit 1
+          fi
 
           SSH_DIR="$(mktemp -d)"
           trap 'rm -rf "$SSH_DIR"' EXIT
@@ -97,12 +101,6 @@ jobs:
           fi
           chmod 600 "$KNOWN_HOSTS_FILE"
 
-          if [ "$DEPLOY_FRONTEND" = "true" ]; then
-            SERVICES=""
-          else
-            SERVICES="postgres redis api worker beat"
-          fi
-
           ssh \
             -i "$KEY_FILE" \
             -p "$EC2_PORT" \
@@ -110,11 +108,11 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
             "${EC2_USER}@${EC2_HOST}" \
-            bash -s -- "$EC2_APP_DIR" "$DEPLOY_REF" "$SERVICES" <<'EOF'
+            bash -s -- "$EC2_APP_DIR" "$DEPLOY_REF" "$DEPLOY_FRONTEND" <<'EOF'
           set -euo pipefail
           APP_DIR="$1"
           DEPLOY_REF="$2"
-          SERVICES="$3"
+          DEPLOY_FRONTEND="$3"
 
           cd "$APP_DIR"
 
@@ -123,19 +121,25 @@ jobs:
             exit 1
           fi
 
-          git fetch --all --prune
-          git checkout "$DEPLOY_REF"
-          git pull --ff-only origin "$DEPLOY_REF"
-
-          if [ -n "$SERVICES" ]; then
-            # shellcheck disable=SC2086
-            docker compose up -d --build --wait $SERVICES
-          else
-            docker compose up -d --build --wait
+          if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            echo "ERROR: Deployment checkout has tracked changes." >&2
+            exit 1
+          fi
+          git fetch origin "$DEPLOY_REF"
+          git checkout --detach FETCH_HEAD
+          docker compose build api
+          if [ "$DEPLOY_FRONTEND" = "true" ]; then
+            docker compose build frontend
+          fi
+          # Stop old processes before the API runs schema migrations.
+          docker compose stop worker beat api
+          docker compose up -d --wait api
+          docker compose up -d --wait worker beat
+          if [ "$DEPLOY_FRONTEND" = "true" ]; then
+            docker compose up -d --wait frontend
           fi
 
           docker compose ps
-          docker image prune -f
           EOF
 
       - name: Write deployment summary

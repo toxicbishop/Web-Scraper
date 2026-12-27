@@ -214,9 +214,9 @@ class AdvancedTests(ScraperTestCase):
                 patch("scheduler.manager.RedBeatSchedulerEntry.save"):
             schedule = self.schedule(**options)
             self.assertEqual(schedule.status_code, 200, schedule.text)
-            job_id = self.tasks.run_scheduled_scrape.run(schedule.json()["id"])["job_id"]
+            job_id = self.run_schedule(schedule.json()["id"])["job_id"]
             self.assertEqual(self.client.get(f"/api/status/{job_id}").json()["webhook_status"], "unchanged")
-            self.tasks.run_scheduled_scrape.run(schedule.json()["id"])
+            self.run_schedule(schedule.json()["id"])
             post.assert_not_called()
             self.site[URL] = "<title>Update</title>"
             retried = self.client.post(f"/api/jobs/{job_id}/retry").json()

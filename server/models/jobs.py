@@ -1,9 +1,11 @@
 """Keep each state change and its execution log in the same transaction."""
+from contextvars import ContextVar
 from sqlalchemy import update
 
 from models.db import JobEvent, ScrapeJob, utcnow
 
 ACTIVE = ("queued", "running", "retrying")
+worker_lease = ContextVar("worker_lease", default=None)
 
 
 class JobStopped(Exception):
@@ -15,10 +17,16 @@ def transition(db, job_id, status, message, progress=None, error=None, page=None
     if progress is not None:
         values["progress"] = progress
     # An atomic condition prevents a late worker from overwriting a cancellation.
+    lease = worker_lease.get()
+    condition = [ScrapeJob.id == job_id, ScrapeJob.status.in_(ACTIVE)]
+    if lease:
+        condition.append(ScrapeJob.lease_token == lease)
+    if status != "running":
+        values.update(lease_token=None, lease_until=None)
+    if status == "retrying":
+        values["published_at"] = utcnow()
     current = db.execute(
-        update(ScrapeJob)
-        .where(ScrapeJob.id == job_id, ScrapeJob.status.in_(ACTIVE))
-        .values(**values)
+        update(ScrapeJob).where(*condition).values(**values)
         .returning(ScrapeJob.progress)
     ).one_or_none()
     if current is None:

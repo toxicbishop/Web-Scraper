@@ -75,6 +75,11 @@ class ScraperTestCase(unittest.TestCase):
     def schedule(self, **options):
         return self.client.post("/api/schedules", json={"url": URL, **options})
 
+    def run_schedule(self, schedule_id):
+        with self.session() as db:
+            generation = db.get(self.db.ScheduledScrape, schedule_id).generation
+        return self.tasks.run_scheduled_scrape.run(schedule_id, generation)
+
     def enqueue(self, **options):
         with patch.object(self.tasks.scrape_url, "delay", return_value=Mock(id="job-test")):
             response = self.client.post("/api/scrape", json={"url": URL, **options})
@@ -248,7 +253,7 @@ class ReliabilityTests(ScraperTestCase):
             response = self.client.post("/api/scrape", json={"url": URL})
             self.assertEqual(response.status_code, 503)
             with self.assertRaises(RuntimeError):
-                self.tasks.run_scheduled_scrape.run(schedule_id)
+                self.run_schedule(schedule_id)
         jobs = self.client.get("/api/jobs").json()["items"]
         self.assertEqual([job["status"] for job in jobs], ["failed", "failed"])
         self.assertTrue(all(job["finished_at"] and job["error"] for job in jobs))

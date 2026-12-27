@@ -49,13 +49,10 @@ def fail_interrupted_job(job_id, message):
 class ScrapeRequest(Request):
     def on_timeout(self, soft, timeout):
         super().on_timeout(soft, timeout)
-        if not soft:
-            fail_interrupted_job(self.kwargs.get("job_id"), "Worker hard time limit reached")
+        # Expired leases are recovered by the maintenance task. The parent
+        # cannot safely identify the lease held by a possibly replaced child.
 
     def on_failure(self, exc_info, *args, **kwargs):
-        exc = exc_info.exception
-        if isinstance(getattr(exc, "exc", exc), WorkerLostError):
-            fail_interrupted_job(self.kwargs.get("job_id"), "Worker exited before the scrape completed")
         return super().on_failure(exc_info, *args, **kwargs)
 
 

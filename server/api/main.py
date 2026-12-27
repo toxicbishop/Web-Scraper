@@ -2,6 +2,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 import os
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import parse_qs
@@ -561,18 +562,20 @@ def list_schedules(db: Session = Depends(workspace)):
 
 @router.patch("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
 def toggle_schedule(schedule_id: int, enabled: bool, db: Session = Depends(workspace)):
-    schedule = owned(db, ScheduledScrape).filter_by(id=schedule_id).first()
+    schedule = owned(db, ScheduledScrape).filter_by(id=schedule_id).with_for_update().first()
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
 
-    schedule.enabled = enabled
+    if schedule.enabled != enabled:
+        schedule.generation = uuid4().hex
+        schedule.enabled = enabled
     sync_schedule(db, schedule, remove=not enabled)
     return {"id": schedule_id, "enabled": enabled}
 
 
 @router.delete("/schedules/{schedule_id}", dependencies=[Depends(require_auth)])
 def delete_schedule(schedule_id: int, db: Session = Depends(workspace)):
-    schedule = owned(db, ScheduledScrape).filter_by(id=schedule_id).first()
+    schedule = owned(db, ScheduledScrape).filter_by(id=schedule_id).with_for_update().first()
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
 
