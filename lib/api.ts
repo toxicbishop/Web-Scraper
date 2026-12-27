@@ -12,10 +12,12 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+export const SESSION_EXPIRED = "Your session has expired.";
+
 export function getErrorMessage(error: unknown, fallback: string) {
   if (axios.isAxiosError(error)) {
     if (error.response?.status === 401 && error.config?.url !== "/token") {
-      return "Session expired. Sign in again from /auth.";
+      return SESSION_EXPIRED;
     }
     const detail = error.response?.data?.detail;
     if (typeof detail === "string" && detail.trim()) return detail;
@@ -42,7 +44,8 @@ export async function health() {
   return data as { status: string };
 }
 
-export type ScrapeMode = "static" | "playwright" | "scroll" | "click_through";
+export type ScrapeMode = "static" | "playwright" | "scroll" | "click_through" | "crawl" | "pagination";
+export type NotificationMode = "off" | "changes" | "finished";
 
 export interface ScrapeOptions {
   mode?: ScrapeMode;
@@ -52,6 +55,25 @@ export interface ScrapeOptions {
   detail_wait_selector?: string;
   max_items?: number;
   selectors?: Record<string, string>;
+  max_pages?: number;
+  max_depth?: number;
+  next_selector?: string;
+  notify_on?: NotificationMode;
+}
+
+export interface PreviewElement {
+  tag: string;
+  text: string;
+  selector: string;
+  group_selector: string;
+  group_count: number;
+}
+
+export async function previewSelectors(url: string, browser: boolean) {
+  const response = await api.post<{ elements: PreviewElement[]; url: string; truncated: boolean }>(
+    "/selectors/preview", { url, browser },
+  );
+  return response.data;
 }
 
 export interface JobItem {
@@ -65,6 +87,7 @@ export interface JobItem {
   progress: number;
   retry_of: number | null;
   can_retry: boolean;
+  webhook_status?: "pending" | "delivered" | "failed" | "unchanged" | "unknown" | null;
 }
 
 export interface JobDetail extends JobItem {
@@ -83,6 +106,8 @@ export interface PageSummary {
   scraped_at: string;
   content_preview: string;
   has_extracted_data?: boolean;
+  version_count: number;
+  changed_at: string | null;
 }
 
 export interface ExtractedData {
@@ -100,6 +125,17 @@ export interface PageDetail {
   extracted_data: ExtractedData | null;
   scraped_at: string;
   last_seen_at: string;
+  version_count: number;
+  changed_at: string | null;
+}
+
+export type PageVersion = Pick<PageDetail, "title" | "content" | "content_hash" | "extracted_data"> & {
+  number: number;
+  created_at: string;
+};
+
+export async function getVersion(id: number, number: number) {
+  return (await api.get<PageVersion>(`/data/${id}/versions/${number}`)).data;
 }
 
 export interface StatsSummary {
@@ -153,7 +189,7 @@ export async function getStats() {
   return data as StatsSummary;
 }
 
-export async function listPages(params: { q?: string; domain?: string; skip?: number; limit?: number } = {}) {
+export async function listPages(params: { q?: string; domain?: string; changed?: boolean; skip?: number; limit?: number } = {}) {
   const { data } = await api.get("/data", { params });
   return data as PaginatedResponse<PageSummary>;
 }
@@ -178,7 +214,7 @@ export interface CreateScheduleOptions extends ScrapeOptions {
   month_of_year?: string;
 }
 
-export interface Schedule {
+export interface Schedule extends Omit<ScrapeOptions, "mode"> {
   id: number;
   url: string;
   mode: string;

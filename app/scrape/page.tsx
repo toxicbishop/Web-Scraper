@@ -4,11 +4,14 @@ import { useState } from "react";
 import { getErrorMessage, JobItem, triggerScrape, ScrapeMode } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import { Empty, Header, Icon, IconName, Notice, SignedOut } from "@/components/Console";
+import Options, { readOptions, selectorError } from "@/components/ScrapeOptions";
 import JobMonitor from "@/components/JobMonitor";
 
 const modes: [ScrapeMode, string, string, IconName][] = [
   ["static", "Static", "Plain HTML pages", "globe"],
   ["playwright", "Browser", "JavaScript with Playwright", "code"],
+  ["crawl", "Crawl", "Follow links by depth", "pages"],
+  ["pagination", "Pagination", "Follow next page links", "arrow"],
   ["scroll", "Scroll", "Infinite feeds", "scroll"],
   ["click_through", "Click through", "Open items in a list", "click"],
 ];
@@ -23,29 +26,13 @@ export default function ScrapePage() {
   async function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const text = (name: string) => String(form.get(name) || "").trim();
-    let selectors: Record<string, string> | undefined;
-    if (text("selectors")) {
-      try {
-        selectors = JSON.parse(text("selectors"));
-        if (!selectors || typeof selectors !== "object" || Array.isArray(selectors) ||
-            Object.entries(selectors).some(([key, value]) => !key.trim() || typeof value !== "string" || !value.trim())) {
-          throw new Error();
-        }
-      } catch {
-        setError('Use a JSON object of CSS selectors, such as {"heading":"h1"}.');
-        return;
-      }
-    }
+    let options;
+    try { options = readOptions(form, mode); }
+    catch { setError(selectorError); return; }
     setError("");
     setBusy(true);
     try {
-      const submitted = await triggerScrape(text("url"), {
-        mode, selectors,
-        ...(mode === "scroll" && { feed_selector: text("feed"), max_scrolls: Number(text("scrolls")) }),
-        ...(mode === "click_through" && { item_selector: text("item"), detail_wait_selector: text("detail"),
-          max_items: Number(text("items")) }),
-      });
+      const submitted = await triggerScrape(String(form.get("url")).trim(), options);
       setJob(submitted);
       if (window.matchMedia("(max-width: 1000px)").matches) {
         requestAnimationFrame(() => document.getElementById("run")?.scrollIntoView({ block: "start" }));
@@ -68,20 +55,7 @@ export default function ScrapePage() {
             </label>)}
           </div>
         </fieldset>
-        {mode === "scroll" && <div className="pair">
-          <label>Feed selector<input name="feed" required defaultValue="body" /></label>
-          <label>Max scrolls<input name="scrolls" type="number" required min={1} defaultValue={10} /></label>
-        </div>}
-        {mode === "click_through" && <>
-          <label>Item selector<input name="item" placeholder="a.product" required /></label>
-          <div className="pair">
-            <label>Wait for selector<input name="detail" required defaultValue="h1" /></label>
-            <label>Max items<input name="items" type="number" required min={1} defaultValue={10} /></label>
-          </div>
-        </>}
-        <label>CSS selectors <small>Optional JSON</small>
-          <textarea name="selectors" rows={3} className="mono" placeholder={'{"heading":"h1","price":".price"}'} />
-        </label>
+        <Options mode={mode} />
         <Notice error={error} />
         <button className="btn primary" disabled={busy}>{busy ? "Starting…" : "Start scrape"}<Icon name="arrow" /></button>
       </form>

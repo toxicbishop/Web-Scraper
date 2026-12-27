@@ -138,13 +138,18 @@ POST /token
 
 ### Scraping
 
-Four modes are supported. `mode` defaults to `static` if omitted.
+Six modes are supported. `mode` defaults to `static` if omitted.
 
 ```
 POST /scrape
   body: {
     "url": "https://example.com",
-    "mode": "static" | "playwright" | "scroll" | "click_through",
+    "mode": "static" | "playwright" | "scroll" | "click_through" | "crawl" | "pagination",
+
+    "max_pages": 10,       // crawl and pagination, including the starting page
+    "max_depth": 1,        // crawl only
+    "next_selector": "a.next",  // pagination only, omit for automatic detection
+    "notify_on": "off" | "changes" | "finished",
 
     // scroll mode
     "feed_selector": "body",   // CSS selector of the scrollable container
@@ -165,9 +170,12 @@ GET  /jobs                list crawl jobs (?status=done&skip=0&limit=20)
 POST /jobs/{id}/cancel    cancel a queued, running or retrying job
 POST /jobs/{id}/retry     create a new run from the original settings
 GET  /stats               aggregate page, job, and schedule counts
-GET  /data                search/list scraped pages (?q=&domain=&skip=0&limit=20)
+POST /selectors/preview   generate CSS options from { "url": "...", "browser": false }
+GET  /data                search/list scraped pages (?q=&domain=&changed=false&skip=0&limit=20)
 GET  /data/{page_id}      full content and extracted_data of a page
-DELETE /data/{page_id}    delete a scraped page
+GET  /data/{page_id}/versions           newest first (?skip=0&limit=20)
+GET  /data/{page_id}/versions/{number}  retrieve a saved snapshot, starting at 1
+DELETE /data/{page_id}    delete a scraped page and its version history
 ```
 
 ### Monitoring a scrape
@@ -184,6 +192,51 @@ The dashboard requests `?background=true` on scrape and retry so local eager mod
 | `playwright` | JS-rendered pages; uses stealth args and randomised UA |
 | `scroll` | Infinite-scroll feeds; scrolls until height stops growing |
 | `click_through` | List views where each item must be opened for full data |
+| `crawl` | Visit linked HTML pages breadth-first, with a depth limit |
+| `pagination` | Follow successive HTML links in an ordered list of results |
+
+### Crawling and pagination
+
+Use **New scrape** for a single run or **Schedules** for recurring checks. Both accept the same extraction, traversal and notification options. For example, the following request to `POST /api/scrape` checks up to eight pages within two links of the starting page.
+
+```json
+{
+  "url": "https://example.org/guides/",
+  "mode": "crawl",
+  "max_pages": 8,
+  "max_depth": 2,
+  "selectors": { "heading": "h1" }
+}
+```
+
+The starting page is depth 0. The maximum depth is 5 and the page budget is 1–50, including failed fetches. Both modes use static HTML, respect the fetch delay, ignore fragments and stay on the starting scheme, host and port, including redirects. Enter the final site URL if the starting URL redirects to a different origin. Pages are limited to 2 MiB each. A failed starting request can retry. Later request failures are logged and other queued pages can still be saved.
+
+**Pagination** looks for `rel="next"`, Next labels, forward arrows and numbered pages with a marked current page. Supply a CSS selector for a link with an `href` to override detection. Pagination ends when the next link is missing, repeats, leaves the origin or reaches the budget. Use **Scroll** or **Click through** for JavaScript-only controls.
+
+### Picking fields and tracking changes
+
+Enter the target URL and choose **Pick visually**. Choose text, name the field and click **Add field**. Use **All matches** for repeated elements or edit the generated JSON. The picker shows a read-only text preview of the starting page, limited to 150 elements and 40 nesting levels. Browser, scroll and click-through modes use the initially rendered DOM before any scrolls or clicks. The preview does not create a job or save a page.
+
+Each URL starts at version 1. A different title, normalized page text or extracted field set creates a new snapshot, even when the page reverts. Keep selectors consistent across runs to avoid configuration changes triggering alerts. Links and metadata alone do not trigger a new version. The comparison hash covers the full normalized text, while stored text is limited to 50,000 characters per version.
+
+Open **Pages** and enable **Changed pages only** to see pages with more than one version, newest change first. Expand a page and choose **Version history** to compare earlier text and fields against the current version. The highlights mark the span between matching beginnings and endings. Versions are retained until the page is deleted. Exports contain the current pages. Restart the API and workers together after upgrading. The API adds the new tables and columns at startup and existing pages become the baseline for future changes.
+
+### Webhook notifications
+
+Set `WEBHOOK_URL` in `server/.env` for the API and workers, then restart them. Use a public HTTPS receiver you control. Leave notifications off unless you want to send job URLs and change details to this receiver. Choose **When saved content changes** (`changes`) for one notification per run that saved changes to existing pages, or **After every run** (`finished`) for every final status, including failures and cancellations. Both options also work on schedules and retries.
+
+```json
+{
+  "event": "page.changed",
+  "job_id": 42,
+  "url": "https://example.org/guides/",
+  "status": "done",
+  "finished_at": "2026-12-27T02:15:00Z",
+  "changes": [{ "page_id": 8, "version": 2, "url": "https://example.org/guides/start" }]
+}
+```
+
+The `finished` event is named `job.finished`. If `WEBHOOK_SECRET` is set, verify `X-Scraper-Signature` as `sha256=` followed by the lowercase hexadecimal HMAC-SHA256 of the raw POST body. Delivery is best effort, with one attempt, no redirects, a 3-second connect timeout and a 5-second read timeout. Only a 2xx response counts as delivered. Check `webhook_status` on the job or the execution log. Delivery failure leaves the scrape outcome intact.
 
 ### Scheduling
 
@@ -274,7 +327,8 @@ POST /export/s3
 
 ## Features
 
-- **Four scrape modes** — static, Playwright, infinite-scroll, and click-through extraction
+- **Six scrape modes** — static, Playwright, infinite scroll, click through, crawling and pagination
+- **Change tracking** — version history, field comparisons and optional webhook notifications
 - **Anti-detection layer** — `--disable-blink-features=AutomationControlled`, rotating User-Agent pool, randomised jitter between page actions, randomised viewport per session
 - **Data-quality gate** — results with no title and under 40 characters of content are rejected before dedup or storage; catches silent blocks, captcha redirects, and failed renders
 - **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL. Existing URLs refresh in place, including when content reverts.
@@ -308,6 +362,8 @@ Both workflows contain commented-out `push` / `schedule` triggers you can uncomm
 | `AUTH_PASSWORD_HASH` | yes* | PBKDF2 password hash (`python -m api.auth`); `*` or set `AUTH_PASSWORD` |
 | `FRONTEND_ORIGIN` | no | CORS allowed origin (default: http://localhost:3000) |
 | `RATE_LIMIT_DELAY` | no | Seconds between requests (default: 1.5) |
+| `WEBHOOK_URL` | notifications only | Public notification endpoint configured on both API and worker |
+| `WEBHOOK_SECRET` | no | Shared signing secret for the receiver |
 | `AWS_ACCESS_KEY_ID` | S3 only | AWS credentials for S3 export |
 | `AWS_SECRET_ACCESS_KEY` | S3 only | AWS credentials for S3 export |
 | `AWS_REGION` | S3 only | AWS region (default: us-east-1) |

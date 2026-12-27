@@ -6,6 +6,15 @@ import { dateTime, Icon, Notice } from "./Console";
 import PageRow from "./PageRow";
 import StatusBadge from "./StatusBadge";
 
+const followJob = (job: JobItem) => isActive(job) || job.webhook_status === "pending";
+const delivery = {
+  pending: "Sending webhook…",
+  delivered: "Webhook delivered.",
+  failed: "Webhook delivery failed. Check the receiving service and server configuration.",
+  unchanged: "No content changes. No webhook sent.",
+  unknown: "Webhook delivery could not be confirmed.",
+};
+
 export function Progress({ job }: { job: JobItem }) {
   return <span className="progress">
     <progress value={job.progress} max={100} aria-label={"Progress of job " + job.job_id} />
@@ -17,7 +26,7 @@ export default function JobMonitor({ id, onRetry, onChange }: {
   id: number; onRetry: (job: JobItem) => void; onChange?: () => void;
 }) {
   const load = useCallback(() => getJobStatus(id), [id]);
-  const { value: job, error, refresh } = useResource(load, true, 1500, isActive);
+  const { value: job, error, refresh } = useResource(load, true, 1500, followJob);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
@@ -62,6 +71,8 @@ export default function JobMonitor({ id, onRetry, onChange }: {
       </div>
       <p className="url">{job.url}</p>
       <Progress job={job} />
+      {!isActive(job) && job.webhook_status &&
+        <p role="status" className={job.webhook_status === "failed" ? "issue" : ""}>{delivery[job.webhook_status]}</p>}
       {job.error && <p className="issue">{job.error}</p>}
       {job.status === "cancelled" && <p>Work stops at the next checkpoint. Previously saved pages are kept.</p>}
       {job.results.length > 0 && <div className="preview-block">

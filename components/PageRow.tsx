@@ -3,8 +3,9 @@ import { useCallback, useState } from "react";
 import { getPage, PageSummary } from "@/lib/api";
 import { useResource } from "@/lib/useResource";
 import { dateTime, Icon, Notice } from "./Console";
+import VersionHistory from "./VersionHistory";
 
-export default function PageRow({ id, title, url, content_preview, scraped_at, has_extracted_data, onDelete }:
+export default function PageRow({ id, title, url, content_preview, scraped_at, has_extracted_data, version_count, changed_at, onDelete }:
   PageSummary & { onDelete?: (id: number) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -13,7 +14,7 @@ export default function PageRow({ id, title, url, content_preview, scraped_at, h
   const extracted = value?.extracted_data;
 
   async function remove() {
-    if (!onDelete || !window.confirm("Delete this page from your collection?")) return;
+    if (!onDelete || !window.confirm("Delete this page and its entire version history?")) return;
     setDeleting(true);
     try { await onDelete(id); }
     finally { setDeleting(false); }
@@ -25,18 +26,21 @@ export default function PageRow({ id, title, url, content_preview, scraped_at, h
       <span className="grow">
         <span className="inline">
           <strong className="truncate">{title || "Untitled page"}</strong>
-          {has_extracted_data && <span className="tag">Structured</span>}
+          {version_count > 1 ? <span className="tag changed">Changed · v{version_count}</span>
+            : has_extracted_data && <span className="tag">Structured</span>}
         </span>
         <span className="url truncate">{url}</span>
         {!open && content_preview && <span className="snippet">{content_preview}</span>}
       </span>
-      <time>{dateTime(scraped_at)}</time>
+      <time>{dateTime(changed_at || scraped_at)}</time>
       <Icon name="chevron" />
     </button>
     {open && <div className="page-detail">
       <Notice error={error} retry={refresh} />
       {!error && !value && <p role="status">Loading content…</p>}
       {value && <>
+        {value.version_count > 1 && <VersionHistory key={value.version_count} page={value} />}
+        {value.last_seen_at && <small>Last checked {dateTime(value.last_seen_at)}</small>}
         {extracted?.meta_description && <p>{extracted.meta_description}</p>}
         {extracted?.fields && <dl className="fields">
           {Object.entries(extracted.fields).map(([name, text]) => <div key={name}>

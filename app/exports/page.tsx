@@ -52,7 +52,7 @@ export default function ExportsPage() {
       <div className="split">
         <section className="panel padded stack">
           <div><h2>Download a file</h2>
-            <p>Includes all {value?.total_pages ?? "…"} saved pages, regardless of search filters.</p></div>
+            <p>Includes {value?.total_pages === 1 ? "1 saved page" : `all ${value?.total_pages ?? "…"} saved pages`}, regardless of search filters.</p></div>
           <fieldset className="formats">
             <legend>File format</legend>
             {formats.map(([id, label, description]) =>

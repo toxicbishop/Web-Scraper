@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { SESSION_EXPIRED } from "@/lib/api";
 
 const icons = {
   logo: "M12 2 2 7l10 5 10-5-10-5ZM2 12l10 5 10-5M2 17l10 5 10-5",
@@ -42,7 +43,10 @@ export function Header({ title, description, children }: {
 
 export function Notice({ error, retry }: { error?: string; retry?: () => void }) {
   return error ? <div role="alert" className="notice">
-    {error}{retry && <button className="link" onClick={retry}>Try again</button>}
+    {error}
+    {error === SESSION_EXPIRED
+      ? <Link className="link" href="/auth">Sign in again</Link>
+      : retry && <button className="link" onClick={retry}>Try again</button>}
   </div> : null;
 }
 

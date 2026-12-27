@@ -42,7 +42,7 @@ function JobList() {
         }}>
           {states.map(state => <option key={state} value={state}>{state === "all" ? "All statuses" : state}</option>)}
         </select>
-        <div className="inline"><small>{value?.total ?? "…"} jobs · Auto-refresh</small>
+        <div className="inline"><small>{value?.total ?? "…"} {value?.total === 1 ? "job" : "jobs"} · Auto-refresh</small>
           <button className="icon-btn" onClick={refresh} aria-label="Refresh jobs"><Icon name="refresh" /></button>
         </div>
       </div>

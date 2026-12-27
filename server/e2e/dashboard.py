@@ -11,7 +11,7 @@ BASE = "http://127.0.0.1:18645"
 NOW = "2026-07-01T10:15:00"
 URL = "https://example.org/guide"
 PAGE = dict(id=1, title="Product guide", url=URL, content_preview="An example paragraph.",
-            scraped_at=NOW, has_extracted_data=True)
+            scraped_at=NOW, has_extracted_data=True, version_count=2, changed_at=NOW)
 
 
 def check(browser, width):
@@ -21,6 +21,10 @@ def check(browser, width):
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     jobs = []
+    submitted = []
+    schedules = []
+    expired_requests = []
+    expired = False
 
     def respond(route):
         path = urlsplit(route.request.url).path.split("/api/")[-1]
@@ -28,6 +32,9 @@ def check(browser, width):
                    "access-control-allow-methods": "GET, POST, PATCH, DELETE"}
         if route.request.method == "OPTIONS":
             return route.fulfill(status=204, headers=headers)
+        if expired and path == "jobs":
+            expired_requests.append(path)
+            return route.fulfill(status=401, json={"detail": "Unauthorized"}, headers=headers)
         if path == "health":
             data = {"status": "ok"}
         elif path == "health/services":
@@ -40,10 +47,21 @@ def check(browser, width):
             items = jobs if path == "jobs" else [PAGE]
             data = dict(items=items, total=len(items), limit=20, skip=0)
         elif path == "data/1":
-            data = dict(**PAGE, content="Detailed result text", extracted_data={"fields": {"Price": "42"}})
+            data = dict(**PAGE, content="Detailed result text", content_hash="after", extracted_data={"fields": {"Price": "42"}})
+        elif path == "data/1/versions/1":
+            data = dict(number=1, title=PAGE["title"], created_at=NOW, content="Original result text", content_hash="before",
+                        extracted_data={"fields": {"Price": "31"}})
+        elif path == "selectors/preview":
+            data = dict(url=URL, truncated=False, elements=[
+                dict(tag="h1", selector="#guide", text="Product guide", group_selector="h1", group_count=1),
+                dict(tag="span", selector="span:nth-of-type(1)", text="$42", group_selector="span.price", group_count=2),
+                dict(tag="span", selector="span:nth-of-type(2)", text="$31", group_selector="span.price", group_count=2),
+            ])
         elif path in ("scrape", "jobs/1/retry"):
+            if path == "scrape":
+                submitted.append(route.request.post_data_json)
             job_id = len(jobs) + 1
-            data = dict(job_id=job_id, url=URL, mode="static", progress=15,
+            data = dict(job_id=job_id, url=URL, mode=submitted[-1]["mode"], progress=15,
                         created_at=NOW, status="running", error=None, finished_at=None, can_retry=False)
             jobs.insert(0, data)
         elif path == "jobs/1/cancel":
@@ -55,9 +73,18 @@ def check(browser, width):
                                             message="Fixture log entry", created_at=NOW)],
                         results=[PAGE] if job["status"] == "done" else [])
         elif path == "schedules":
-            data = []
+            if route.request.method == "POST":
+                schedules.append(dict(**route.request.post_data_json, id=1, cron="*/15 * * * *", enabled=True))
+                data = {"id": 1, "status": "scheduled"}
+            else:
+                data = schedules
         elif path == "export":
             data = [PAGE]
+        elif path == "export/s3":
+            options = route.request.post_data_json
+            if not options.get("bucket"):
+                return route.fulfill(status=400, json={"detail": "No S3 bucket configured"}, headers=headers)
+            data = dict(bucket=options["bucket"], key=options["key_prefix"] + "/pages.csv")
         else:
             return route.fulfill(status=404, headers=headers)
         return route.fulfill(json=data, headers=headers)
@@ -71,22 +98,72 @@ def check(browser, width):
         page.get_by_role("button", name="Open navigation").click()
     page.get_by_role("navigation").get_by_text("New scrape", exact=True).click()
     page.get_by_label("Target URL").fill(URL)
+    page.get_by_role("radio", name="Crawl").check()
+    page.get_by_label("Max pages").fill("7")
+    page.get_by_label("Max depth").fill("2")
+    page.get_by_role("button", name="Pick visually").click()
+    dialog = page.get_by_role("dialog")
+    dialog.get_by_role("button", name="$42").click()
+    dialog.get_by_label("All 2 matches").check()
+    dialog.get_by_label("Field name").fill("Price")
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    dialog.get_by_role("button", name="Add field").click()
     page.get_by_role("button", name="Start scrape").click()
     page.get_by_text("Fixture log entry").first.wait_for()
+    assert submitted[0]["mode"] == "crawl" and submitted[0]["max_pages"] == 7
+    assert submitted[0]["max_depth"] == 2 and submitted[0]["selectors"] == {"Price": "span.price"}
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.get_by_role("button", name="Cancel job").click()
     page.get_by_role("button", name="Retry job").click()
     page.wait_for_function("document.body.innerText.includes('#2')")
-    jobs[0].update(status="done", progress=100, finished_at=NOW, can_retry=True)
+    jobs[0].update(status="done", progress=100, finished_at=NOW, can_retry=True, webhook_status="pending")
+    page.get_by_text("Sending webhook…").wait_for()
+    jobs[0].update(webhook_status="delivered")
+    page.get_by_text("Webhook delivered.").wait_for()
     page.get_by_text("Product guide", exact=True).first.click()
     page.get_by_text("Detailed result text").wait_for()
+    page.get_by_role("button", name="Version history").click()
+    page.get_by_text("Original", exact=True).wait_for()
+    assert not page.get_by_text("The current content matches this earlier version.").count()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     for name in ("jobs", "pages", "schedules", "exports", "auth", "dashboard"):
         page.goto(BASE + "/" + name, wait_until="networkidle")
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), name
+        if name == "pages":
+            with page.expect_request(lambda r: "/data?" in r.url and "changed=true" in r.url):
+                page.get_by_label("Changed pages only").check()
+        if name == "schedules":
+            page.get_by_label("Target URL").fill(URL)
+            page.get_by_label("Scrape mode").select_option("pagination")
+            page.get_by_label("Next page selector").fill("a.more")
+            page.get_by_label("Webhook notifications").select_option("changes")
+            page.get_by_role("button", name="Create schedule").click()
+            page.get_by_text(URL, exact=True).wait_for()
+            assert schedules[0]["next_selector"] == "a.more" and schedules[0]["notify_on"] == "changes"
         if name == "exports":
+            assert "1 saved page," in page.get_by_text("regardless of search filters").inner_text()
             page.get_by_role("radio", name="JSON").check()
             with page.expect_download() as dl:
                 page.get_by_role("button", name="Download JSON").click()
             assert "Product guide" in dl.value.path().read_text()
+            upload = page.get_by_role("button", name="Upload CSV to S3")
+            upload.click()
+            page.get_by_text("No S3 bucket configured").wait_for()
+            page.get_by_label("Bucket").fill("test-bucket")
+            page.get_by_label("Key prefix").fill("guides")
+            upload.click()
+            page.get_by_text("Uploaded to s3://test-bucket/guides/pages.csv").wait_for()
+            assert not page.get_by_text("No S3 bucket configured").count()
+    expired = True
+    page.clock.install()
+    page.goto(BASE + "/jobs")
+    notice = page.get_by_role("main").get_by_role("alert")
+    notice.wait_for()
+    assert notice.get_by_role("button", name="Try again").count() == 0
+    page.clock.fast_forward(6000)
+    notice.get_by_role("link", name="Sign in again").click()
+    page.get_by_label("Username").wait_for()
+    assert expired_requests == ["jobs"], "Polling continued after session expiry"
     assert not errors, errors
     print(f"Passed at {width}px")
     page.close()

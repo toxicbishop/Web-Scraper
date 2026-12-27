@@ -6,7 +6,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from dotenv import load_dotenv
 
 load_dotenv()
-from models.db import SessionLocal, ScrapedPage, utcnow
+from models.db import SessionLocal, ScrapedPage, PageVersion, utcnow
 from models.jobs import transition
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -48,6 +48,15 @@ def is_low_quality(data: dict) -> bool:
     return not title and len(content) < MIN_CONTENT_CHARS
 
 
+def snapshot(db, page, when, job_id):
+    page.version_count += 1
+    db.add(PageVersion(
+        page_id=page.id, number=page.version_count, job_id=job_id, created_at=when,
+        title=page.title, content=page.content, content_hash=page.content_hash,
+        extracted_data=page.extracted_data,
+    ))
+
+
 def save_page(data: dict, *, job_id=None, progress=90):
     if is_low_quality(data):
         print(f"[pipeline] Low-quality result skipped: {data['url']}")
@@ -69,14 +78,25 @@ def save_page(data: dict, *, job_id=None, progress=90):
             extracted_data=json.dumps(fields) if fields else None,
             last_seen_at=utcnow(), status="done",
         )
-        # Concurrent workers may both see a new URL before either commits.
+        # Insert or lock the current row before comparing versions. The no-op
+        # conflict update returns the previous contents even for racing writers.
         insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
         statement = insert(ScrapedPage).values(url=data["url"], **values)
-        statement = statement.on_conflict_do_update(index_elements=["url"], set_=values)
+        statement = statement.on_conflict_do_update(index_elements=["url"], set_={"url": data["url"]})
         page = db.scalars(statement.returning(ScrapedPage)).one()
+        changed = page.content_hash != values["content_hash"] or page.title != values["title"]
+        if not page.version_count:
+            # Older installations have a current page but no version rows yet.
+            snapshot(db, page, page.last_seen_at or page.scraped_at, None)
+        for key, value in values.items():
+            setattr(page, key, value)
+        if changed:
+            page.changed_at = values["last_seen_at"]
+            snapshot(db, page, page.changed_at, job_id)
         if job_id is not None:
             # If cancellation won the race, JobStopped rolls back the page too.
-            transition(db, job_id, "running", f"Saved page #{page.id}", progress, page=page)
+            label = "Content changed" if changed else "Saved page"
+            transition(db, job_id, "running", f"{label} #{page.id} · v{page.version_count}", progress, page=page)
         db.commit()
         db.refresh(page)
 

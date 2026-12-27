@@ -11,8 +11,9 @@ export default function PagesPage() {
   const { token } = useAuthStore();
   const [skip, setSkip] = useState(0);
   const [filters, setFilters] = useState({ q: "", domain: "" });
+  const [changed, setChanged] = useState(false);
   const [deleteError, setDeleteError] = useState("");
-  const load = useCallback(() => listPages({ ...filters, skip, limit: 20 }), [filters, skip]);
+  const load = useCallback(() => listPages({ ...filters, changed, skip, limit: 20 }), [filters, changed, skip]);
   const { value, error, refresh } = useResource(load, !!token);
 
   async function remove(id: number) {
@@ -44,10 +45,13 @@ export default function PagesPage() {
       <section className="panel">
         <div className="panel-head bar">
           <h2>{value?.total ?? "…"} saved {value?.total === 1 ? "page" : "pages"}</h2>
+          <label className="inline"><input type="checkbox" checked={changed} onChange={e => {
+            setChanged(e.target.checked); setSkip(0);
+          }} />Changed pages only</label>
           <button className="icon-btn" onClick={refresh} aria-label="Refresh pages"><Icon name="refresh" /></button>
         </div>
         {value && !value.items.length && <Empty>No saved pages match this view.</Empty>}
-        {value?.items.map(page => <PageRow key={page.id} {...page} onDelete={remove} />)}
+        {value?.items.map(page => <PageRow key={page.id + "-" + page.version_count} {...page} onDelete={remove} />)}
       </section>
       <Pager skip={skip} total={value?.total ?? 0} onChange={setSkip} />
     </>}

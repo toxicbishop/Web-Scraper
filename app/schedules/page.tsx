@@ -6,6 +6,7 @@ import { useAuthStore } from "@/lib/store";
 import { useResource } from "@/lib/useResource";
 import { dateTime, Header, Icon, Notice, Empty, SignedOut } from "@/components/Console";
 import StatusBadge from "@/components/StatusBadge";
+import Options, { readOptions, selectorError } from "@/components/ScrapeOptions";
 
 export default function SchedulesPage() {
   const { token } = useAuthStore();
@@ -13,6 +14,7 @@ export default function SchedulesPage() {
   const [mode, setMode] = useState<ScrapeMode>("static");
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
 
   async function change(action: () => Promise<unknown>) {
     setBusy(true);
@@ -29,13 +31,16 @@ export default function SchedulesPage() {
     const form = event.currentTarget;
     const data = new FormData(form);
     const text = (name: string) => String(data.get(name) || "").trim();
+    let options;
+    try { options = readOptions(data, mode); }
+    catch { setProblem(selectorError); return; }
     void change(async () => {
       await createSchedule(text("url"), {
-        mode, minute: text("minute"), hour: text("hour"), day_of_week: text("week"),
+        ...options, minute: text("minute"), hour: text("hour"), day_of_week: text("week"),
         day_of_month: text("day"), month_of_year: text("month"),
-        item_selector: text("item") || undefined, feed_selector: text("feed") || "body",
       });
       form.reset();
+      setRevision(n => n + 1);
       setMode("static");
     });
   }
@@ -52,10 +57,10 @@ export default function SchedulesPage() {
           <label>Target URL<input type="url" name="url" required placeholder="https://example.com" /></label>
           <label>Scrape mode<select value={mode} onChange={e => setMode(e.target.value as ScrapeMode)}>
             <option value="static">Static</option><option value="playwright">Browser</option>
+            <option value="crawl">Crawl</option><option value="pagination">Pagination</option>
             <option value="scroll">Scroll</option><option value="click_through">Click through</option>
           </select></label>
-          {mode === "click_through" && <label>Item selector<input name="item" required placeholder=".card" /></label>}
-          {mode === "scroll" && <label>Feed selector<input name="feed" required defaultValue="body" /></label>}
+          <Options key={revision} mode={mode} />
           <fieldset>
             <legend>Cron expression</legend>
             <div className="cron">
@@ -76,6 +81,10 @@ export default function SchedulesPage() {
           {value?.map(item => <article key={item.id} className="schedule-row">
             <strong>{item.url}</strong>
             <p className="mono">{item.mode} · {item.cron}</p>
+            {(item.mode === "crawl" || item.mode === "pagination") &&
+              <p>Page limit {item.max_pages}{item.mode === "crawl" ? " · Depth " + item.max_depth : " · " + (item.next_selector || "Auto-detect")}</p>}
+            {item.notify_on && item.notify_on !== "off" &&
+              <p>Webhook · {item.notify_on === "changes" ? "Content changes" : "Every run"}</p>}
             <small>{item.last_triggered_at ? "Last run " + dateTime(item.last_triggered_at) : "No runs yet"}</small>
             <div className="bar">
               <StatusBadge status={item.enabled ? "enabled" : "paused"} />

@@ -31,7 +31,7 @@ class RecentHashes:
         self.keys.add(key)
 
 
-class ReliabilityTests(unittest.TestCase):
+class ScraperTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         env = patch.dict(os.environ, DATABASE_URL="sqlite://", AUTH_USERNAME="check",
@@ -81,6 +81,8 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["job_id"]
 
+
+class ReliabilityTests(ScraperTestCase):
     def test_cancel_before_delivery_is_terminal(self):
         job_id = self.enqueue()
         path = f"/api/jobs/{job_id}/cancel"

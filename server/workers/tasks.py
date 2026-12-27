@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 from models.db import SessionLocal, ScrapeJob, ScheduledScrape, utcnow
-from models.jobs import transition, JobStopped
+from models.jobs import ACTIVE, transition, JobStopped
+from pipeline.notifications import notify_job
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CELERY_ALWAYS_EAGER = os.getenv("CELERY_ALWAYS_EAGER", "false").lower() in ("true", "1", "yes")
@@ -51,6 +52,7 @@ class DispatchError(RuntimeError):
 
 def dispatch_scrape(db, url, mode, *, retry_of=None, background_tasks=None, **options):
     job = ScrapeJob(url=url, mode=mode, status="queued", options_json=json.dumps(options),
+                    webhook_status="pending" if options.get("notify_on") in ("finished", "changes") else None,
                     retry_of=retry_of)
     db.add(job)
     db.flush()
@@ -73,6 +75,7 @@ def dispatch_scrape(db, url, mode, *, retry_of=None, background_tasks=None, **op
         try:
             transition(db, job.id, "failed", message, error=message)
             db.commit()
+            notify_job(job.id, options.get("notify_on"))
         except JobStopped:
             db.rollback()
         raise DispatchError(message) from exc
@@ -95,6 +98,10 @@ def scrape_url(
     detail_wait_selector: str = "h1",
     max_items: int = 10,
     selectors: dict = None,
+    max_pages: int = 10,
+    max_depth: int = 1,
+    next_selector: str = None,
+    notify_on: str = "off",
 ):
     from scraper.fetcher import (
         fetch_page,
@@ -103,17 +110,22 @@ def scrape_url(
         fetch_with_click_through,
     )
     from pipeline.store import save_page
+    from scraper.traversal import traverse
 
     def record(status, message, progress=None, error=None):
         if job_id is not None:
             with SessionLocal.begin() as db:
                 transition(db, job_id, status, message, progress, error)
+            if status not in ACTIVE:
+                notify_job(job_id, notify_on)
 
     def step(label, index, total):
         record("running", f"{label} {index} of {total}", 15 + 50 * index // total)
 
-    try:
-        record("running", f"Attempt {self.request.retries + 1} started", 5)
+    def extract():
+        if mode in ("crawl", "pagination"):
+            yield from traverse(url, mode, max_pages, max_depth, next_selector, selectors, record)
+            return
         record("running", f"Fetching page in {mode} mode", 15)
         if mode == "playwright":
             results = [fetch_page(url, selectors=selectors)]
@@ -133,9 +145,13 @@ def scrape_url(
             results = [fetch_page_static(url, selectors=selectors)]
 
         record("running", f"Extracted {len(results)} result(s). Checking content", 70)
-        saved_count = 0
         for index, data in enumerate(results, 1):
-            progress = 70 + 25 * index // len(results)
+            yield data, 70 + 25 * index // len(results)
+
+    try:
+        record("running", f"Attempt {self.request.retries + 1} started", 5)
+        saved_count = 0
+        for index, (data, progress) in enumerate(extract(), 1):
             if save_page(data, job_id=job_id, progress=progress):
                 saved_count += 1
             else:
@@ -188,6 +204,10 @@ def run_scheduled_scrape(schedule_id: int):
             item_selector=schedule.item_selector,
             detail_wait_selector=schedule.detail_wait_selector,
             max_items=schedule.max_items,
+            max_pages=schedule.max_pages,
+            max_depth=schedule.max_depth,
+            next_selector=schedule.next_selector,
+            notify_on=schedule.notify_on,
             selectors=selectors,
         )
         schedule.last_triggered_at = utcnow()

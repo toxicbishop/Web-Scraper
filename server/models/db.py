@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, create_engine, inspect, text
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 import os
 from dotenv import load_dotenv
@@ -41,6 +41,23 @@ class ScrapedPage(Base):
     status = Column(String, default="pending")
     scraped_at = Column(DateTime, default=utcnow)
     last_seen_at = Column(DateTime, default=utcnow)
+    version_count = Column(Integer, nullable=False, default=0)
+    changed_at = Column(DateTime, nullable=True)
+
+
+class PageVersion(Base):
+    __tablename__ = "page_versions"
+    __table_args__ = (UniqueConstraint("page_id", "number"),)
+
+    id = Column(Integer, primary_key=True)
+    page_id = Column(Integer, nullable=False)
+    number = Column(Integer, nullable=False)
+    job_id = Column(Integer, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    title = Column(String)
+    content = Column(Text)
+    content_hash = Column(String(64))
+    extracted_data = Column(Text)
 
 
 class ScrapeJob(Base):
@@ -56,6 +73,7 @@ class ScrapeJob(Base):
     error = Column(Text, nullable=True)
     options_json = Column(Text, nullable=True)
     retry_of = Column(Integer, nullable=True)
+    webhook_status = Column(String, nullable=True)
     progress = Column(Integer, default=0)
 
 
@@ -70,6 +88,7 @@ class JobEvent(Base):
     progress = Column(Integer, nullable=False)
     page_id = Column(Integer, nullable=True)
     page_hash = Column(String(64), nullable=True)
+    page_version = Column(Integer, nullable=True)
 
 
 class ScheduledScrape(Base):
@@ -98,6 +117,10 @@ class ScheduledScrape(Base):
     max_scrolls = Column(Integer, default=10)
     max_items = Column(Integer, default=10)
     selectors_json = Column(Text, nullable=True)
+    max_pages = Column(Integer, default=10)
+    max_depth = Column(Integer, default=1)
+    next_selector = Column(String)
+    notify_on = Column(String, default="off")
 
     enabled = Column(Boolean, default=True)
     created_at = Column(DateTime, default=utcnow)
@@ -108,11 +131,19 @@ def _ensure_columns():
     """Add new columns to pre-existing SQLite/Postgres tables without requiring manual migrations."""
     migrations = [
         ("scraped_pages", "extracted_data", "TEXT"),
+        ("scraped_pages", "version_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("scraped_pages", "changed_at", "TIMESTAMP"),
         ("scrape_jobs", "mode", "VARCHAR"),
         ("scrape_jobs", "options_json", "TEXT"),
         ("scrape_jobs", "retry_of", "INTEGER"),
+        ("scrape_jobs", "webhook_status", "VARCHAR"),
         ("scrape_jobs", "progress", "INTEGER DEFAULT 0"),
+        ("job_events", "page_version", "INTEGER"),
         ("scheduled_scrapes", "selectors_json", "TEXT"),
+        ("scheduled_scrapes", "max_pages", "INTEGER DEFAULT 10"),
+        ("scheduled_scrapes", "max_depth", "INTEGER DEFAULT 1"),
+        ("scheduled_scrapes", "next_selector", "VARCHAR"),
+        ("scheduled_scrapes", "notify_on", "VARCHAR DEFAULT 'off'"),
     ]
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())

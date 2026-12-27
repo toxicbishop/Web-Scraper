@@ -65,6 +65,11 @@ def _build_item_url(base_url: str, current_url: str, idx: int) -> str:
 # ── Standard single-page fetch (Playwright, stealth-aware) ─────────────────────
 
 def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
+    final_url, html = fetch_browser_html(url)
+    return parse_html(final_url, html, selectors=selectors)
+
+
+def fetch_browser_html(url: str):
     url = validate_public_http_url(url)
     time.sleep(RATE_LIMIT_DELAY)
 
@@ -88,10 +93,15 @@ def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
         finally:
             browser.close()
 
-    return parse_html(final_url, html, selectors=selectors)
+    return final_url, html
 
 
 def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
+    final_url, html = fetch_static_html(url)
+    return parse_html(final_url, html, selectors=selectors)
+
+
+def fetch_static_html(url: str, *, allow_redirect=None, bounded=False):
     import requests
 
     current_url = validate_public_http_url(url)
@@ -100,17 +110,29 @@ def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> d
     headers = {"User-Agent": _random_ua()}
     response = None
     for _ in range(MAX_REDIRECTS + 1):
-        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False)
-        if 300 <= response.status_code < 400 and "location" in response.headers:
-            next_url = urljoin(current_url, response.headers["location"])
-            current_url = validate_public_http_url(next_url)
-            continue
-        break
-    else:
-        raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")
-
-    response.raise_for_status()
-    return parse_html(current_url, response.text, selectors=selectors)
+        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False, stream=bounded)
+        try:
+            if 300 <= response.status_code < 400 and "location" in response.headers:
+                next_url = urljoin(current_url, response.headers["location"])
+                if allow_redirect and not allow_redirect(next_url):
+                    raise ValueError("Redirect leaves the crawl origin")
+                current_url = validate_public_http_url(next_url)
+                continue
+            response.raise_for_status()
+            if not bounded:
+                return current_url, response.text
+            mime = response.headers.get("Content-Type", "").split(";")[0].lower().strip()
+            if mime and mime not in ("text/html", "application/xhtml+xml", "text/plain"):
+                raise ValueError("Expected an HTML or text page")
+            body = bytearray()
+            for chunk in response.iter_content(65536):
+                if len(body) + len(chunk) > 2 * 1024 * 1024:
+                    raise ValueError("Page exceeds the 2 MiB limit")
+                body.extend(chunk)
+            return current_url, body.decode(response.encoding or "utf-8", errors="replace")
+        finally:
+            response.close()
+    raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")
 
 
 # ── Scroll-to-load (infinite-scroll feeds) ──────────────────────────────────────
@@ -241,7 +263,10 @@ def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) 
     links: list[str] = []
     seen_links: set[str] = set()
     for anchor in soup.find_all("a", href=True):
-        resolved = urljoin(url, anchor["href"].strip())
+        try:
+            resolved = urljoin(url, anchor["href"].strip())
+        except ValueError:
+            continue
         if urlsplit(resolved).scheme.lower() in ("http", "https") and resolved not in seen_links:
             seen_links.add(resolved)
             links.append(resolved)

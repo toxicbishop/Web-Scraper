@@ -26,4 +26,5 @@ def transition(db, job_id, status, message, progress=None, error=None, page=None
     db.add(JobEvent(
         job_id=job_id, status=status, message=message, progress=current[0] or 0,
         page_id=page.id if page else None, page_hash=page.content_hash if page else None,
+        page_version=page.version_count if page else None,
     ))

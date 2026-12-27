@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import jwt
+import soupsieve
 from fastapi import BackgroundTasks, FastAPI, APIRouter, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -20,10 +21,11 @@ from starlette.requests import Request
 
 from api.auth import load_secret_key, verify_configured_credentials
 from models.jobs import ACTIVE, JobStopped, transition
-from models.db import JobEvent, init_db, get_db, ScrapedPage, ScrapeJob, ScheduledScrape
+from models.db import JobEvent, init_db, get_db, PageVersion, ScrapedPage, ScrapeJob, ScheduledScrape
 from workers.tasks import dispatch_scrape, DispatchError, app as celery_app
 from models import db as database
 from pipeline import store
+from pipeline.notifications import notify_job
 from redbeat.schedulers import ensure_conf
 from scheduler.manager import upsert_beat_entry, remove_beat_entry, schedule_cron
 from pipeline.export import pages_to_csv, pages_to_json, pages_to_markdown, upload_csv_to_s3
@@ -120,6 +122,10 @@ class ScrapeRequest(BaseModel):
     detail_wait_selector: str = "h1"
     max_items: int = 10
     selectors: Optional[dict[str, str]] = None
+    max_pages: int = 10
+    max_depth: int = 1
+    next_selector: Optional[str] = None
+    notify_on: str = "off"
 
 
 def validate_scrape(body: ScrapeRequest):
@@ -127,13 +133,44 @@ def validate_scrape(body: ScrapeRequest):
         target_url = validate_public_http_url(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    if body.mode not in ("static", "playwright", "scroll", "click_through"):
+    if body.mode not in ("static", "playwright", "scroll", "click_through", "crawl", "pagination"):
         raise HTTPException(status_code=400, detail="Invalid mode")
+    if not 1 <= body.max_pages <= 50 or not 0 <= body.max_depth <= 5:
+        raise HTTPException(status_code=400, detail="Use 1–50 pages and a depth of 0–5.")
+    if body.next_selector:
+        try:
+            soupsieve.compile(body.next_selector)
+        except (ValueError, soupsieve.SelectorSyntaxError, NotImplementedError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid next page CSS selector.") from exc
+    if body.notify_on not in ("off", "changes", "finished"):
+        raise HTTPException(status_code=400, detail="Invalid notification setting.")
+    if body.notify_on != "off":
+        try:
+            validate_public_http_url(os.getenv("WEBHOOK_URL", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Configure a public WEBHOOK_URL on the server first.") from exc
     if body.mode == "click_through" and not (body.item_selector or "").strip():
         raise HTTPException(status_code=400, detail="item_selector is required for click_through mode")
     if body.max_items < 1 or body.max_scrolls < 1:
         raise HTTPException(status_code=400, detail="max_items and max_scrolls must be positive")
     return target_url
+
+
+class PreviewRequest(BaseModel):
+    url: str
+    browser: bool = False
+
+
+@router.post("/selectors/preview", dependencies=[Depends(require_auth)])
+@limiter.limit("10/minute")
+def preview_selectors(request: Request, body: PreviewRequest):
+    from scraper.preview import preview
+    try:
+        return preview(body.url, body.browser)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Could not load this preview. Check the URL or enter CSS manually.") from exc
 
 
 @router.post("/scrape", dependencies=[Depends(require_auth)])
@@ -154,8 +191,13 @@ def submit_job(db, body, tasks, retry_of=None):
 
 
 def job_summary(job):
+    delivery = job.webhook_status
+    # Do not leave clients polling indefinitely if a worker exits after saving.
+    if delivery == "pending" and job.finished_at and database.utcnow() - job.finished_at > timedelta(minutes=1):
+        delivery = "unknown"
     return {
         "job_id": job.id, "url": job.url, "mode": job.mode or "static", "status": job.status,
+        "webhook_status": delivery,
         "created_at": job.created_at, "finished_at": job.finished_at, "error": job.error,
         "progress": 100 if job.status in ("done", "skipped") else job.progress or 0,
         "retry_of": job.retry_of, "can_retry": job.options_json is not None and job.status not in ACTIVE,
@@ -176,7 +218,9 @@ def cancel_job(job_id: int, db: Session = Depends(get_db)):
         transition(db, job_id, "cancelled", "Cancelled by user")
     except JobStopped as exc:
         raise HTTPException(status_code=409, detail="This job has already finished.") from exc
+    options = json.loads(job.options_json or "{}")
     db.commit()
+    notify_job(job_id, options.get("notify_on"))
     return job_summary(job)
 
 
@@ -201,6 +245,8 @@ def job_status(job_id: int, db: Session = Depends(get_db)):
     # Never link to a newer scrape at the same URL or a deleted page.
     pages = (db.query(ScrapedPage).join(JobEvent, JobEvent.page_id == ScrapedPage.id)
              .filter(JobEvent.job_id == job_id, JobEvent.page_hash == ScrapedPage.content_hash)
+             .filter(or_(JobEvent.page_version == ScrapedPage.version_count,
+                         JobEvent.page_version.is_(None) & (ScrapedPage.version_count <= 1)))
              .order_by(JobEvent.id).limit(20).all())
     return {
         **job_summary(job),
@@ -272,6 +318,7 @@ def page_summary(page):
     return {
         "id": page.id, "url": page.url, "title": page.title, "scraped_at": page.scraped_at,
         "content_preview": (page.content or "")[:300], "has_extracted_data": bool(page.extracted_data),
+        "version_count": page.version_count or 1, "changed_at": page.changed_at,
     }
 
 
@@ -281,6 +328,7 @@ def list_data(
     request: Request,
     q: Optional[str] = None,
     domain: Optional[str] = None,
+    changed: bool = False,
     skip: int = 0,
     limit: int = 20,
     db: Session = Depends(get_db),
@@ -288,6 +336,8 @@ def list_data(
     limit = max(1, min(limit, 100))
     skip = max(0, skip)
     query = db.query(ScrapedPage).filter(ScrapedPage.status == "done")
+    if changed:
+        query = query.filter(ScrapedPage.version_count > 1)
 
     if q and q.strip():
         term = f"%{q.strip()}%"
@@ -305,7 +355,7 @@ def list_data(
 
     total = query.count()
     pages = (
-        query.order_by(ScrapedPage.scraped_at.desc(), ScrapedPage.id.desc())
+        query.order_by((ScrapedPage.changed_at if changed else ScrapedPage.scraped_at).desc(), ScrapedPage.id.desc())
         .offset(skip)
         .limit(limit)
         .all()
@@ -318,11 +368,14 @@ def list_data(
     }
 
 
-@router.get("/data/{page_id}", dependencies=[Depends(require_auth)])
-def get_page(page_id: int, db: Session = Depends(get_db)):
-    page = db.query(ScrapedPage).filter_by(id=page_id).first()
+def require_page(db, page_id):
+    page = db.get(ScrapedPage, page_id)
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
+    return page
+
+
+def page_content(page):
     extracted_data = None
     if page.extracted_data:
         try:
@@ -330,22 +383,52 @@ def get_page(page_id: int, db: Session = Depends(get_db)):
         except ValueError:
             extracted_data = None
     return {
-        "id": page.id, "url": page.url, "title": page.title, "content": page.content,
+        "title": page.title, "content": page.content,
         "content_hash": page.content_hash, "extracted_data": extracted_data,
-        "scraped_at": page.scraped_at, "last_seen_at": page.last_seen_at,
     }
+
+
+@router.get("/data/{page_id}", dependencies=[Depends(require_auth)])
+def get_page(page_id: int, db: Session = Depends(get_db)):
+    page = require_page(db, page_id)
+    return {**page_summary(page), **page_content(page), "last_seen_at": page.last_seen_at}
+
+
+@router.get("/data/{page_id}/versions", dependencies=[Depends(require_auth)])
+def versions(page_id: int, skip: int = 0, limit: int = 20, db: Session = Depends(get_db)):
+    page = require_page(db, page_id)
+    skip, limit = max(skip, 0), max(1, min(100, limit))
+    rows = (db.query(PageVersion.number, PageVersion.title, PageVersion.created_at)
+            .filter_by(page_id=page_id).order_by(PageVersion.number.desc())
+            .offset(skip).limit(limit).all())
+    items = [dict(row._mapping) for row in rows]
+    if not page.version_count and not skip and not items:
+        items.append({"number": 1, "title": page.title, "created_at": page.last_seen_at})
+    return {"items": items, "total": page.version_count or 1, "skip": skip, "limit": limit}
+
+
+@router.get("/data/{page_id}/versions/{number}", dependencies=[Depends(require_auth)])
+def get_version(page_id: int, number: int, db: Session = Depends(get_db)):
+    page = require_page(db, page_id)
+    if not page.version_count and number == 1:
+        return {**page_content(page), "number": 1, "created_at": page.last_seen_at}
+    row = db.query(PageVersion).filter_by(page_id=page_id, number=number).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Version not found")
+    return {**page_content(row), "number": number, "created_at": row.created_at}
 
 
 @router.delete("/data/{page_id}", dependencies=[Depends(require_auth)])
 def delete_page(page_id: int, db: Session = Depends(get_db)):
-    page = db.query(ScrapedPage).filter_by(id=page_id).first()
+    page = db.query(ScrapedPage).filter_by(id=page_id).with_for_update().first()
     if not page:
         raise HTTPException(status_code=404, detail="Page not found")
     # Detach historical job events so reused primary keys never resurface a different page.
     db.query(JobEvent).filter_by(page_id=page_id).update(
-        {JobEvent.page_id: None, JobEvent.page_hash: None},
+        {JobEvent.page_id: None, JobEvent.page_hash: None, JobEvent.page_version: None},
         synchronize_session=False,
     )
+    db.query(PageVersion).filter_by(page_id=page_id).delete(synchronize_session=False)
     db.delete(page)
     db.commit()
     return {"id": page_id, "status": "deleted"}
@@ -399,6 +482,8 @@ def list_schedules(db: Session = Depends(get_db)):
     return [
         {
             "id": s.id, "url": s.url, "mode": s.mode,
+            "max_pages": s.max_pages, "max_depth": s.max_depth,
+            "next_selector": s.next_selector, "notify_on": s.notify_on,
             "cron": f"{s.minute} {s.hour} {s.day_of_month} {s.month_of_year} {s.day_of_week}",
             "enabled": s.enabled, "created_at": s.created_at, "last_triggered_at": s.last_triggered_at,
         }
