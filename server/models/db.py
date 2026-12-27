@@ -91,10 +91,12 @@ class PageVersion(Base):
 class ScrapeJob(Owned, Base):
     __tablename__ = "scrape_jobs"
     __table_args__ = (Index("ix_job_owner_recent", "owner_id", "created_at", "id"),
-                      Index("ix_job_owner_status", "owner_id", "status", "created_at", "id"))
+                      Index("ix_job_owner_status", "owner_id", "status", "created_at", "id"),
+                      Index("uq_job_schedule_run", "schedule_run_id", unique=True))
 
     id = Column(Integer, primary_key=True, index=True)
     celery_task_id = Column(String, unique=True)
+    schedule_run_id = Column(String(64))
     published_at = Column(DateTime)
     lease_until = Column(DateTime)
     lease_token = Column(String(32))
@@ -130,8 +132,7 @@ class ScheduledScrape(Owned, Base):
     """
     A recurring scrape job. Mirrors a RedBeat entry (same id used as the
     RedBeat entry name: 'schedule:{id}') so the DB row and the live Beat
-    schedule stay in sync — DB is the source of truth for display,
-    RedBeat is the source of truth for actually firing.
+    schedule stay in sync. SQL owns the schedule and RedBeat fires it.
     """
     __tablename__ = "scheduled_scrapes"
     __table_args__ = (Index("ix_schedule_owner_enabled", "owner_id", "enabled"),)

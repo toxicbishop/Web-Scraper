@@ -158,7 +158,7 @@ The environment login is the administrator and owns all pre-upgrade data. Open *
 
 Disabling a member invalidates their sessions and unredeemed download tickets. Scheduled runs are skipped while disabled. Queued jobs check access when a worker picks them up. An already running job or download can finish. Re-enabling requires a fresh login and makes the existing workspace available again.
 
-**Administration** also reports worker availability, active slots, uptime, tasks received and configured limits. For process limits, use Linux Celery prefork workers, as in Docker. Local inline mode and the Windows solo pool do not enforce prefork process limits. The soft timeout ends the attempt and records a failure. The parent process records hard timeouts and lost worker processes. Child processes recycle after the configured number of tasks or when they exceed the memory threshold after a task. Compose also applies CPU and memory limits to the entire worker container.
+**Administration** also reports worker availability, active slots, uptime, tasks received and configured limits. For process limits, use Linux Celery prefork workers, as in Docker. Local inline mode and the Windows solo pool do not enforce prefork process limits. The soft timeout ends the attempt and records a failure. A periodic maintenance task recovers expired worker leases and unpublished jobs, with a limit of three recoveries. Child processes recycle after the configured number of tasks or when they exceed the memory threshold after a task. Compose also applies CPU and memory limits to the entire worker container.
 
 Workers and API previews share a Redis request interval per normalized hostname. It applies across accounts, schemes and ports to static fetches, redirect hops and intercepted browser navigations. Browser assets and background requests are excluded. Redis keys expire automatically. A Redis outage stops distributed requests until a retry succeeds. Eager mode uses a process-local limiter. Set `RATE_LIMIT_DELAY` to zero only to disable pacing. Each page is limited to 2 MiB of fetched HTML or serialized browser markup. Scroll and click-through jobs allow up to 100 steps each.
 
@@ -386,7 +386,7 @@ POST /export/s3
 - **Anti-detection layer** — `--disable-blink-features=AutomationControlled`, rotating User-Agent pool, randomised jitter between page actions, randomised viewport per session
 - **Data-quality gate** — results with no title and under 40 characters of content are rejected before dedup or storage; catches silent blocks, captcha redirects, and failed renders
 - **Deduplication** — Redis remembers SHA-256 hashes for seven days. A matching current SQL row suppresses duplicate content at a new URL in the same account, even on a cache miss or concurrent first writes. Existing URLs refresh in place, including when content reverts.
-- **Dynamic scheduling** — celery-redbeat stores schedules in Redis; add, enable, disable, or delete without restarting the Beat process (fully manageable via the `/schedules` UI)
+- **Dynamic scheduling** — SQL owns schedules and RedBeat fires them from Redis. Maintenance repairs missing or stale entries. Pausing or resuming a schedule invalidates older queued triggers. Redelivered triggers reuse the original job. Manage schedules through the `/schedules` UI.
 - **Exports** — use `/exports` to download CSV, JSON or Markdown, or upload CSV to Amazon S3. All saved pages are included, regardless of search filters.
 - **Retry logic** — Celery retries temporary failures such as timeouts, HTTP 429 and server errors up to three times at 10-second intervals. Permanent errors such as HTTP 404 and oversized documents stop immediately. Jobs stay active during retries. No usable pages yields `skipped`. Failed dispatch returns 503 and records a failed job.
 - **JWT auth** — stateless token auth on all data and schedule endpoints
@@ -400,10 +400,12 @@ Pre-made GitHub Actions workflows are included under `.github/workflows/` (manua
 
 | Workflow | File | Purpose | Required Secrets |
 |---|---|---|---|
-| Deploy to EC2 | `.github/workflows/deploy-ec2.yml` | Pulls the chosen branch over SSH and runs `docker compose up -d --build --wait` on EC2 (with optional `deploy_frontend=false` when hosting the frontend on Vercel) | `EC2_HOST`, `EC2_SSH_KEY` (optional: `EC2_KNOWN_HOSTS`; vars: `EC2_USER`, `EC2_PORT`, `EC2_APP_DIR`) |
+| Deploy to EC2 | `.github/workflows/deploy-ec2.yml` | Fetches the chosen branch, builds images, stops old backend processes and starts the API before workers and Beat. Set `deploy_frontend=false` for Vercel. | `EC2_HOST`, `EC2_SSH_KEY` (optional: `EC2_KNOWN_HOSTS`; vars: `EC2_USER`, `EC2_PORT`, `EC2_APP_DIR`, `USE_RENDER_DATABASE`) |
 | Export to S3 Bucket | `.github/workflows/s3-export.yml` | Authenticates against `POST /api/token`, triggers `POST /api/export/s3`, and optionally verifies the uploaded object in S3 via AWS OIDC | `API_URL`, `AUTH_USERNAME`, `AUTH_PASSWORD` (optional vars: `S3_BUCKET`, `S3_KEY_PREFIX`, `AWS_REGION`; secret: `AWS_ROLE_TO_ASSUME`) |
 
 Both workflows contain commented-out `push` / `schedule` triggers you can uncomment once repository secrets are set.
+
+Set the repository variable `USE_RENDER_DATABASE=true` to select the Render Compose override during EC2 deployment. The host must already have the correct `server/.env` and a database backup.
 
 ## Environment Variables
 

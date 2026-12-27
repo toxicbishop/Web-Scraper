@@ -84,3 +84,27 @@ class RecoveryTests(ScraperTestCase):
                 result = self.tasks.run_scheduled_scrape.run(schedule_id, generation)
                 self.assertEqual(result["status"], "skipped")
             dispatch.assert_not_called()
+
+    def test_redelivered_schedule_trigger_creates_only_one_job(self):
+        with patch("api.main.upsert_beat_entry"):
+            schedule_id = self.schedule().json()["id"]
+        with self.session() as db:
+            generation = db.get(self.db.ScheduledScrape, schedule_id).generation
+        with patch.object(self.tasks.scrape_url, "delay", return_value=Mock(id="child")) as publish:
+            task = self.tasks.run_scheduled_scrape
+            first = task.apply(args=(schedule_id, generation), task_id="trigger-1").get()
+            second = task.apply(args=(schedule_id, generation), task_id="trigger-1").get()
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(second, {"status": "duplicate", "job_id": first["job_id"]})
+        publish.assert_called_once()
+
+    def test_upgrade_adds_schedule_run_uniqueness_to_existing_database(self):
+        from sqlalchemy import inspect
+        with self.db.engine.begin() as conn:
+            conn.exec_driver_sql("DROP INDEX uq_job_schedule_run")
+            conn.exec_driver_sql("ALTER TABLE scrape_jobs DROP COLUMN schedule_run_id")
+            conn.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 6")
+        self.db.init_db()
+        with self.db.engine.connect() as conn:
+            indexes = inspect(conn).get_indexes("scrape_jobs")
+            self.assertTrue(any(i["name"] == "uq_job_schedule_run" and i["unique"] for i in indexes))

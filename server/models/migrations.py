@@ -110,7 +110,12 @@ def recovery_columns(conn, metadata):
         conn.execute(text("UPDATE scheduled_scrapes SET generation=:g WHERE id=:id"), {"g": uuid4().hex, "id": id})
 
 
-REVISIONS = (baseline, ownership, indexes, page_hostnames, recovery_columns)
+def scheduled_run_dedup(conn, metadata):
+    add_missing(conn, [("scrape_jobs", "schedule_run_id", "VARCHAR(64)")])
+    indexes(conn, metadata)
+
+
+REVISIONS = (baseline, ownership, indexes, page_hostnames, recovery_columns, scheduled_run_dedup)
 
 
 def upgrade(engine, metadata):

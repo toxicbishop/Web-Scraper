@@ -104,6 +104,35 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.client.delete(path).status_code, 200)
         self.assertFalse(self.store.r.exists(key))
 
+    def test_reconciliation_repairs_missing_stale_and_orphaned_entries(self):
+        from redbeat import RedBeatSchedulerEntry
+        from redbeat.schedulers import ensure_conf, get_redis
+        from scheduler.manager import reconcile_schedules
+        from workers.tasks import app
+
+        with patch("api.main.validate_public_http_url", return_value=self.url):
+            created = self.client.post("/api/schedules", json={"url": self.url, "minute": "*/15"})
+        self.assertEqual(created.status_code, 200)
+        schedule_id = created.json()["id"]
+        path = f"/api/schedules/{schedule_id}"
+        self.addCleanup(self.client.delete, path)
+        conf = ensure_conf(app)
+        redis = get_redis(app)
+        key = f"{conf.key_prefix}schedule:{schedule_id}"
+        orphan = f"{conf.key_prefix}schedule:-{uuid4().int}"
+        self.addCleanup(lambda: redis.pipeline().zrem(conf.schedule_key, orphan).delete(orphan).execute())
+        original = RedBeatSchedulerEntry.from_key(key, app=app)
+        generation = original.args[1]
+        original.args = [schedule_id, "stale"]
+        original.save()
+        redis.zadd(conf.schedule_key, {orphan: 0})
+        reconcile_schedules()
+        self.assertEqual(RedBeatSchedulerEntry.from_key(key, app=app).args, [schedule_id, generation])
+        self.assertIsNone(redis.zscore(conf.schedule_key, orphan))
+        redis.delete(key)
+        reconcile_schedules()
+        self.assertEqual(RedBeatSchedulerEntry.from_key(key, app=app).args, [schedule_id, generation])
+
     def test_queued_pagination_and_change_notification(self):
         from celery.contrib.testing.worker import start_worker
         from requests import Response

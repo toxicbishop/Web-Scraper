@@ -2,6 +2,7 @@ import json
 from datetime import timedelta
 from uuid import uuid4
 from sqlalchemy import or_, update
+from sqlalchemy.exc import IntegrityError
 from celery.exceptions import Retry, SoftTimeLimitExceeded
 from celery.signals import worker_process_init
 from models.db import Account, PRIMARY, SessionLocal, ScrapeJob, ScheduledScrape, utcnow
@@ -22,10 +23,11 @@ class DispatchError(RuntimeError):
     pass
 
 
-def dispatch_scrape(db, url, mode, *, owner_id, retry_of=None, background_tasks=None, **options):
+def dispatch_scrape(db, url, mode, *, owner_id, retry_of=None, background_tasks=None,
+                    schedule_run_id=None, **options):
     job = ScrapeJob(owner_id=owner_id, url=url, mode=mode, status="queued", options_json=json.dumps(options),
                     webhook_status="pending" if options.get("notify_on") in ("finished", "changes") else None,
-                    retry_of=retry_of)
+                    retry_of=retry_of, schedule_run_id=schedule_run_id)
     db.add(job)
     db.flush()
     message = f"Retry of job #{retry_of} queued" if retry_of else "Job queued"
@@ -264,8 +266,8 @@ def maintain_reliability():
     reconcile_schedules()
 
 
-@app.task
-def run_scheduled_scrape(schedule_id: int, generation=None):
+@app.task(bind=True)
+def run_scheduled_scrape(self, schedule_id: int, generation=None):
     """
     Fired by RedBeat on the configured cron. Creates a fresh ScrapeJob row
     (so it shows up in the normal job history/UI) then delegates to scrape_url,
@@ -280,21 +282,27 @@ def run_scheduled_scrape(schedule_id: int, generation=None):
                 id=schedule.owner_id, enabled=True).first():
             return {"status": "skipped", "reason": "account disabled"}
 
+        run_id = self.request.id
+        if run_id:
+            existing = db.query(ScrapeJob).filter_by(schedule_run_id=run_id).first()
+            if existing:
+                return {"status": "duplicate", "job_id": existing.id}
         selectors = json.loads(schedule.selectors_json) if schedule.selectors_json else None
-        job = dispatch_scrape(
-            db, schedule.url, schedule.mode,
-            owner_id=schedule.owner_id,
-            feed_selector=schedule.feed_selector,
-            max_scrolls=schedule.max_scrolls,
-            item_selector=schedule.item_selector,
-            detail_wait_selector=schedule.detail_wait_selector,
-            max_items=schedule.max_items,
-            max_pages=schedule.max_pages,
-            max_depth=schedule.max_depth,
-            next_selector=schedule.next_selector,
-            notify_on=schedule.notify_on,
-            selectors=selectors,
-        )
+        try:
+            job = dispatch_scrape(
+                db, schedule.url, schedule.mode,
+                owner_id=schedule.owner_id, schedule_run_id=run_id,
+                feed_selector=schedule.feed_selector, max_scrolls=schedule.max_scrolls,
+                item_selector=schedule.item_selector, detail_wait_selector=schedule.detail_wait_selector,
+                max_items=schedule.max_items, max_pages=schedule.max_pages, max_depth=schedule.max_depth,
+                next_selector=schedule.next_selector, notify_on=schedule.notify_on, selectors=selectors,
+            )
+        except IntegrityError:
+            db.rollback()
+            existing = db.query(ScrapeJob).filter_by(schedule_run_id=run_id).first() if run_id else None
+            if existing:
+                return {"status": "duplicate", "job_id": existing.id}
+            raise
         schedule.last_triggered_at = utcnow()
         db.commit()
         return {"status": "ok", "schedule_id": schedule_id, "job_id": job.id}

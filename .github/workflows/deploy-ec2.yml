@@ -85,6 +85,10 @@ jobs:
             echo "::error::Use an absolute application directory and a branch name without a leading dash."
             exit 1
           fi
+          if [[ "$USE_RENDER_DATABASE" != "true" && "$USE_RENDER_DATABASE" != "false" ]]; then
+            echo "::error::USE_RENDER_DATABASE must be true or false."
+            exit 1
+          fi
 
           SSH_DIR="$(mktemp -d)"
           trap 'rm -rf "$SSH_DIR"' EXIT
