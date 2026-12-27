@@ -22,7 +22,7 @@ A web scraper with a FastAPI backend, async Celery task queue, Redis-backed dedu
 | Scheduling | celery-redbeat — dynamic cron schedules, no Beat restart needed |
 | Deduplication | Redis hash hints (7-day TTL) checked against SQL rows |
 | Storage | PostgreSQL via SQLAlchemy |
-| Export | CSV stream download + S3 upload via boto3 |
+| Export | Streaming CSV, JSON, Markdown and S3 uploads |
 | API | FastAPI + JWT auth + slowapi rate limiting |
 | Infra | Docker Compose (postgres, redis, api, worker, beat, frontend) |
 
@@ -124,16 +124,36 @@ cd server
 celery -A workers.tasks beat -S redbeat.RedBeatScheduler --loglevel=info
 ```
 
+## Upgrading an existing database
+
+Back up the database and stop the old API, workers and Beat before upgrading. Start the new API first and restart the other services after its health check passes. The API runs ordered SQLAlchemy migrations for SQLite and PostgreSQL at startup. To run them separately, use the same environment and database URL as the API, then run `python -m models.migrations` from `server/`. Use an absolute SQLite path to avoid opening a different database.
+
+The revision log is stored in `schema_migrations`. An SQLite write lock or PostgreSQL transaction advisory lock serializes simultaneous upgrades. The upgrade preserves page IDs, history and existing jobs. SQLite rebuilds the page table to replace the global URL constraint, so allow extra space for a copy. PostgreSQL replaces the constraint in place. The new indexes cover owner-specific jobs, pages, changes, content hashes, schedules and exports, plus job events and version lookups. To roll back, restore the backup with the previous application version.
+
+## Accounts and workers
+
+The environment login is the administrator and owns all pre-upgrade data. Open **Administration** to create a member account or disable access. Each member has a separate collection, history, job queue view, schedules and exports. Members can save the same URL independently. The administrator manages access without seeing members’ saved pages or job details. Passwords for new members must contain 12–512 characters and are stored as salted PBKDF2 hashes.
+
+Disabling a member invalidates their sessions and unredeemed download tickets. Scheduled runs are skipped while disabled. Queued jobs check access when a worker picks them up. An already running job or download can finish. Re-enabling requires a fresh login and makes the existing workspace available again.
+
+**Administration** also reports worker availability, active slots, uptime, tasks received and configured limits. For process limits, use Linux Celery prefork workers, as in Docker. Local inline mode and the Windows solo pool do not enforce prefork process limits. The soft timeout ends the attempt and records a failure. The parent process records hard timeouts and lost worker processes. Child processes recycle after the configured number of tasks or when they exceed the memory threshold after a task. Compose also applies CPU and memory limits to the entire worker container.
+
+Workers and API previews share a Redis request interval per normalized hostname. It applies across accounts, schemes and ports to static fetches, redirect hops and intercepted browser navigations. Browser assets and background requests are excluded. Redis keys expire automatically. A Redis outage stops distributed requests until a retry succeeds. Eager mode uses a process-local limiter. Set `RATE_LIMIT_DELAY` to zero only to disable pacing. Each page is limited to 2 MiB of fetched HTML or serialized browser markup. Scroll and click-through jobs allow up to 100 steps each.
+
 ## API Reference
 
-The paths below are relative to `/api`. All data and service checks require `Authorization: Bearer <token>`. Login, the root service info and liveness probes are public.
+The paths below are relative to `/api`. Send `Authorization: Bearer <token>` for authenticated requests. Login, root service info and liveness probes are public. Browser downloads use a short-lived ticket.
 
 ### Auth
 
 ```
 POST /token
-  body:    { "username": "<AUTH_USERNAME>", "password": "<password>" }
+  body:    { "username": "<username>", "password": "<password>" }
   returns: { "access_token": "..." }
+GET /me                    current username and admin flag
+GET /accounts              list members (admin)
+POST /accounts             create a member with username and password (admin)
+PATCH /accounts/{id}       change access with { "enabled": false } (admin)
 ```
 
 ### Scraping
@@ -264,18 +284,23 @@ DELETE /schedules/{id}      remove schedule and cancel the Beat entry
 
 ```
 GET  /export          export scraped pages (?format=csv|json|md&full=false|true)
+POST /export/ticket   request a browser download with { "format": "csv", "full": false }
+POST /export/download submit the ticket as a form field called ticket
 POST /export/s3       upload CSV to S3
   body: { "bucket": "my-bucket", "key_prefix": "scraper-exports" }
   returns: { "bucket": "...", "key": "...", "url": "..." }
 ```
 
-Set `S3_BUCKET` or provide a bucket in the request. Configure AWS credentials in the environment or use an IAM role. Downloads read 100 rows at a time. S3 uploads use an 8 MiB memory buffer and temporary disk space for larger files.
+The browser hands the response to its native download manager using a 60-second ticket bound to the account and export options. The ticket travels in the POST body. API clients can still use authenticated `GET /export`. Downloads and S3 uploads read batches of 100 rows in descending ID order and release the database connection between batches. Updates or deletions during the export may affect later batches. Newer IDs are excluded after the first batch.
+
+Configure AWS credentials or an IAM role and set `S3_BUCKET`. Members upload only to the configured bucket under `accounts/<account-id>/`. The administrator may also specify a bucket. Uploads stream into boto3 without a full temporary CSV. The bucket and webhook receiver are server-managed destinations. Configure their access controls separately.
 
 ### Health
 
 ```
 GET /health            API liveness, also available at /health outside the API prefix
 GET /health/services   authenticated database, Redis, worker and Beat status
+GET /health/workers    admin-only worker utilization and resource limits
 ```
 
 The dashboard checks services every 30 seconds. The database probe executes a query, the worker probe waits for a Celery ping, and the Beat probe checks the RedBeat lock (up to 30 seconds of lag). `inline` means the API runs scrapes itself. `unknown` means the service could not be checked.
@@ -361,7 +386,13 @@ Both workflows contain commented-out `push` / `schedule` triggers you can uncomm
 | `AUTH_USERNAME` | yes | API login username |
 | `AUTH_PASSWORD_HASH` | yes* | PBKDF2 password hash (`python -m api.auth`); `*` or set `AUTH_PASSWORD` |
 | `FRONTEND_ORIGIN` | no | CORS allowed origin (default: http://localhost:3000) |
-| `RATE_LIMIT_DELAY` | no | Seconds between requests (default: 1.5) |
+| `RATE_LIMIT_DELAY` | no | Seconds between requests per hostname, default 1.5. Set in the root environment for Compose. |
+| `WORKER_CONCURRENCY` | no | Child processes per worker, default 2 |
+| `WORKER_MEMORY_KIB` | no | Per-child memory recycling threshold, default 524288 KiB |
+| `WORKER_TASKS_PER_CHILD` | no | Recycle each child after 100 tasks by default |
+| `SCRAPE_SOFT_LIMIT_SECONDS` | no | Prefork soft timeout, default 300 seconds |
+| `SCRAPE_HARD_LIMIT_SECONDS` | no | Must exceed the soft timeout, default 330 seconds |
+| `WORKER_CONTAINER_MEMORY` / `WORKER_CONTAINER_CPUS` | no | Compose worker container limits, default 2 GiB and 2 CPUs. Set in the root environment. |
 | `WEBHOOK_URL` | notifications only | Public notification endpoint configured on both API and worker |
 | `WEBHOOK_SECRET` | no | Shared signing secret for the receiver |
 | `AWS_ACCESS_KEY_ID` | S3 only | AWS credentials for S3 export |

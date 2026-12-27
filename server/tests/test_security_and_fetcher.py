@@ -195,7 +195,7 @@ class FetcherSecurityAndBugfixTests(unittest.TestCase):
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
         with patch("scraper.security.socket.getaddrinfo", return_value=fake_addrinfo), \
              patch("requests.get", return_value=redirect_resp) as mock_get, \
-             patch("scraper.fetcher.time.sleep"):
+             patch("scraper.fetcher.RATE_LIMIT_DELAY", 0):
             with self.assertRaises(ValueError):
                 fetcher.fetch_page_static("https://example.com/redirect")
             mock_get.assert_called_once()

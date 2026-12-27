@@ -2,13 +2,15 @@ import json
 import os
 from uuid import uuid4
 from celery import Celery
-from celery.exceptions import Retry
+from celery.exceptions import Retry, SoftTimeLimitExceeded
+from celery.signals import worker_process_init
 from dotenv import load_dotenv
 
 load_dotenv()
-from models.db import SessionLocal, ScrapeJob, ScheduledScrape, utcnow
+from models.db import Account, PRIMARY, SessionLocal, ScrapeJob, ScheduledScrape, utcnow
 from models.jobs import ACTIVE, transition, JobStopped
 from pipeline.notifications import notify_job
+from workers import limits
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CELERY_ALWAYS_EAGER = os.getenv("CELERY_ALWAYS_EAGER", "false").lower() in ("true", "1", "yes")
@@ -37,6 +39,12 @@ app.conf.update(
     task_track_started=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    worker_concurrency=limits.CONCURRENCY,
+    worker_max_tasks_per_child=limits.TASKS_PER_CHILD,
+    worker_max_memory_per_child=limits.MEMORY_KIB,
+    task_soft_time_limit=limits.SOFT_SECONDS,
+    task_time_limit=limits.HARD_SECONDS,
+    worker_send_task_events=True,
     # RedBeat: Redis-backed dynamic schedule store. Entries can be added/removed
     # at runtime (via scheduler/manager.py) without restarting the beat process —
     # that's what makes this "dynamic" rather than a static celeryconfig schedule.
@@ -46,12 +54,18 @@ app.conf.update(
 )
 
 
+@worker_process_init.connect
+def reset_pool(**kwargs):
+    from models import db as database
+    database.engine.dispose(close=False)
+
+
 class DispatchError(RuntimeError):
     pass
 
 
-def dispatch_scrape(db, url, mode, *, retry_of=None, background_tasks=None, **options):
-    job = ScrapeJob(url=url, mode=mode, status="queued", options_json=json.dumps(options),
+def dispatch_scrape(db, url, mode, *, owner_id, retry_of=None, background_tasks=None, **options):
+    job = ScrapeJob(owner_id=owner_id, url=url, mode=mode, status="queued", options_json=json.dumps(options),
                     webhook_status="pending" if options.get("notify_on") in ("finished", "changes") else None,
                     retry_of=retry_of)
     db.add(job)
@@ -86,7 +100,7 @@ def dispatch_scrape(db, url, mode, *, retry_of=None, background_tasks=None, **op
     return job
 
 
-@app.task(bind=True, max_retries=3, default_retry_delay=10)
+@app.task(bind=True, base=limits.ScrapeTask, max_retries=3, default_retry_delay=10)
 def scrape_url(
     self,
     url: str,
@@ -123,6 +137,7 @@ def scrape_url(
         record("running", f"{label} {index} of {total}", 15 + 50 * index // total)
 
     def extract():
+        # Existing schedules and queued messages may predate API step limits.
         if mode in ("crawl", "pagination"):
             yield from traverse(url, mode, max_pages, max_depth, next_selector, selectors, record)
             return
@@ -131,7 +146,7 @@ def scrape_url(
             results = [fetch_page(url, selectors=selectors)]
         elif mode == "scroll":
             results = [fetch_infinite_scroll(
-                url, feed_selector=feed_selector, max_scrolls=max_scrolls,
+                url, feed_selector=feed_selector, max_scrolls=min(max_scrolls, limits.MAX_STEPS),
                 selectors=selectors, on_step=step,
             )]
         elif mode == "click_through":
@@ -139,7 +154,7 @@ def scrape_url(
                 raise ValueError("item_selector is required for click_through mode")
             results = fetch_with_click_through(
                 url, item_selector=item_selector, detail_wait_selector=detail_wait_selector,
-                max_items=max_items, selectors=selectors, on_step=step,
+                max_items=min(max_items, limits.MAX_STEPS), selectors=selectors, on_step=step,
             )
         else:
             results = [fetch_page_static(url, selectors=selectors)]
@@ -149,6 +164,16 @@ def scrape_url(
             yield data, 70 + 25 * index // len(results)
 
     try:
+        if job_id is not None:
+            with SessionLocal() as db:
+                job = db.get(ScrapeJob, job_id)
+                if not job or job.status not in ACTIVE:
+                    raise JobStopped
+                disabled = job.owner_id != PRIMARY and not db.query(Account.id).filter_by(
+                    id=job.owner_id, enabled=True).first()
+            if disabled:
+                record("cancelled", "Account disabled")
+                return {"status": "cancelled"}
         record("running", f"Attempt {self.request.retries + 1} started", 5)
         saved_count = 0
         for index, (data, progress) in enumerate(extract(), 1):
@@ -165,6 +190,9 @@ def scrape_url(
         return {"status": "ok" if saved_count else "skipped", "url": url, "mode": mode, "saved": saved_count}
     except JobStopped:
         return {"status": "cancelled"}
+    except SoftTimeLimitExceeded:
+        limits.fail_interrupted_job(job_id, "Worker soft time limit reached")
+        return {"status": "failed"}
     except Exception as exc:
         try:
             if self.request.retries >= self.max_retries:
@@ -195,10 +223,14 @@ def run_scheduled_scrape(schedule_id: int):
         schedule = db.query(ScheduledScrape).filter_by(id=schedule_id).first()
         if not schedule or not schedule.enabled:
             return {"status": "skipped", "reason": "schedule missing or disabled"}
+        if schedule.owner_id != PRIMARY and not db.query(Account.id).filter_by(
+                id=schedule.owner_id, enabled=True).first():
+            return {"status": "skipped", "reason": "account disabled"}
 
         selectors = json.loads(schedule.selectors_json) if schedule.selectors_json else None
         job = dispatch_scrape(
             db, schedule.url, schedule.mode,
+            owner_id=schedule.owner_id,
             feed_selector=schedule.feed_selector,
             max_scrolls=schedule.max_scrolls,
             item_selector=schedule.item_selector,

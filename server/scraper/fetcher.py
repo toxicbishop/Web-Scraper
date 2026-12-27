@@ -9,6 +9,8 @@ from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
 
 from scraper.security import validate_public_http_url
+from scraper.throttle import wait_for_domain
+from celery.exceptions import SoftTimeLimitExceeded
 
 RATE_LIMIT_DELAY = float(os.getenv("RATE_LIMIT_DELAY", "1.5"))
 MAX_REDIRECTS = 5
@@ -45,7 +47,9 @@ def _attach_ssrf_guard(page) -> None:
             return
         try:
             validate_public_http_url(req_url, resolve_dns=True)
-        except ValueError:
+            if route.request.is_navigation_request():
+                wait_for_domain(req_url, RATE_LIMIT_DELAY)
+        except (ValueError, RuntimeError):
             route.abort()
             return
         route.continue_()
@@ -69,9 +73,15 @@ def fetch_page(url: str, selectors: Optional[dict[str, str]] = None) -> dict:
     return parse_html(final_url, html, selectors=selectors)
 
 
+def _browser_content(page):
+    html = page.content()
+    if len(html.encode("utf-8")) > 2 * 1024 * 1024:
+        raise ValueError("Page exceeds the 2 MiB limit")
+    return html
+
+
 def fetch_browser_html(url: str):
     url = validate_public_http_url(url)
-    time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
@@ -88,7 +98,7 @@ def fetch_browser_html(url: str):
         try:
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _jitter()
-            html = page.content()
+            html = _browser_content(page)
             final_url = page.url or url
         finally:
             browser.close()
@@ -101,16 +111,16 @@ def fetch_page_static(url: str, selectors: Optional[dict[str, str]] = None) -> d
     return parse_html(final_url, html, selectors=selectors)
 
 
-def fetch_static_html(url: str, *, allow_redirect=None, bounded=False):
+def fetch_static_html(url: str, *, allow_redirect=None):
     import requests
 
     current_url = validate_public_http_url(url)
-    time.sleep(RATE_LIMIT_DELAY)
 
     headers = {"User-Agent": _random_ua()}
     response = None
     for _ in range(MAX_REDIRECTS + 1):
-        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False, stream=bounded)
+        wait_for_domain(current_url, RATE_LIMIT_DELAY)
+        response = requests.get(current_url, headers=headers, timeout=15, allow_redirects=False, stream=True)
         try:
             if 300 <= response.status_code < 400 and "location" in response.headers:
                 next_url = urljoin(current_url, response.headers["location"])
@@ -119,8 +129,6 @@ def fetch_static_html(url: str, *, allow_redirect=None, bounded=False):
                 current_url = validate_public_http_url(next_url)
                 continue
             response.raise_for_status()
-            if not bounded:
-                return current_url, response.text
             mime = response.headers.get("Content-Type", "").split(";")[0].lower().strip()
             if mime and mime not in ("text/html", "application/xhtml+xml", "text/plain"):
                 raise ValueError("Expected an HTML or text page")
@@ -151,7 +159,6 @@ def fetch_infinite_scroll(
     or once max_scrolls is hit.
     """
     url = validate_public_http_url(url)
-    time.sleep(RATE_LIMIT_DELAY)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=STEALTH_ARGS)
@@ -181,7 +188,7 @@ def fetch_infinite_scroll(
                     break  # nothing new loaded, stop early
                 last_height = new_height
 
-            html = page.content()
+            html = _browser_content(page)
             final_url = page.url or url
         finally:
             browser.close()
@@ -208,7 +215,6 @@ def fetch_with_click_through(
     caller) rather than hardcoded to one site's DOM.
     """
     url = validate_public_http_url(url)
-    time.sleep(RATE_LIMIT_DELAY)
     results: list[dict] = []
 
     with sync_playwright() as p:
@@ -232,11 +238,13 @@ def fetch_with_click_through(
                     page.wait_for_selector(detail_wait_selector, timeout=8000)
                     _jitter(1.0, 2.5)
 
-                    html = page.content()
+                    html = _browser_content(page)
                     item_url = _build_item_url(url, page.url, idx)
                     parsed = parse_html(item_url, html, selectors=selectors)
                     if parsed:
                         results.append(parsed)
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     if on_step:
                         on_step("Skipped item", idx + 1, min(max_items, len(items)))
@@ -282,6 +290,8 @@ def parse_html(url: str, html: str, selectors: Optional[dict[str, str]] = None) 
                 continue
             try:
                 matches = [el.get_text(separator=" ", strip=True) for el in soup.select(sel)]
+            except SoftTimeLimitExceeded:
+                raise
             except Exception:
                 matches = []
             matches = [m for m in matches if m]

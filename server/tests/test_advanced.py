@@ -17,6 +17,7 @@ class AdvancedTests(ScraperTestCase):
         self.set_eager(True)
         self.enterContext(patch.dict(os.environ, WEBHOOK_URL="", WEBHOOK_SECRET=""))
         self.enterContext(patch("scraper.fetcher.time.sleep"))
+        self.enterContext(patch("scraper.fetcher.RATE_LIMIT_DELAY", 0))
         self.get = self.enterContext(patch("requests.get", side_effect=self.html))
         self.site = {URL: "<title>Index</title>"}
 
@@ -145,8 +146,10 @@ class AdvancedTests(ScraperTestCase):
         self.assertEqual(self.client.get(path + "/versions", headers={"Authorization": ""}).status_code, 401)
         self.client.delete(path)
         self.assertEqual(self.client.get(path + "/versions/2").status_code, 404)
-        self.save("Reuse")
-        self.assertEqual(self.client.get(path + "/versions").json()["total"], 1)
+        replacement = self.save("Reuse")
+        self.assertNotEqual(replacement.id, page_id)
+        self.assertEqual(self.client.get(path + "/versions").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/data/{replacement.id}/versions").json()["total"], 1)
 
     def test_picker_handles_overlapping_classes_and_unstyled_siblings(self):
         html = ('<div><p>First</p><p class="price">Second</p>'

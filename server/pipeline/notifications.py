@@ -38,7 +38,7 @@ def notify_job(job_id, notify_on):
             job = db.get(ScrapeJob, job_id)
             rows = (db.query(PageVersion.page_id, PageVersion.number, ScrapedPage.url)
                     .join(ScrapedPage, ScrapedPage.id == PageVersion.page_id)
-                    .filter(PageVersion.job_id == job_id, PageVersion.number > 1)
+                    .filter(ScrapedPage.owner_id == job.owner_id, PageVersion.job_id == job_id, PageVersion.number > 1)
                     .order_by(PageVersion.id).all())
             if not rows and notify_on == "changes":
                 job.webhook_status = "unchanged"

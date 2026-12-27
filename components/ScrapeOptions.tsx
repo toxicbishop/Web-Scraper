@@ -116,13 +116,13 @@ export default function Options({ mode }: { mode: ScrapeMode }) {
   return <>
     {mode === "scroll" && <div className="pair">
       <label>Feed selector<input name="feed" required defaultValue="body" /></label>
-      <label>Max scrolls<input name="scrolls" type="number" required min={1} defaultValue={10} /></label>
+      <label>Max scrolls<input name="scrolls" type="number" required min={1} max={100} defaultValue={10} /></label>
     </div>}
     {mode === "click_through" && <>
       <label>Item selector<input name="item" placeholder="a.product" required /></label>
       <div className="pair">
         <label>Wait for selector<input name="detail" required defaultValue="h1" /></label>
-        <label>Max items<input name="items" type="number" required min={1} defaultValue={10} /></label>
+        <label>Max items<input name="items" type="number" required min={1} max={100} defaultValue={10} /></label>
       </div>
     </>}
     {(mode === "crawl" || mode === "pagination") && <div>

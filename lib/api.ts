@@ -1,4 +1,5 @@
 import axios from "axios";
+import { useAuthStore } from "./store";
 
 const BASE = process.env.NEXT_PUBLIC_API_URL || "/api";
 
@@ -6,7 +7,7 @@ export const api = axios.create({ baseURL: BASE });
 
 api.interceptors.request.use((config) => {
   if (typeof window !== "undefined") {
-    const token = localStorage.getItem("scraper_token");
+    const token = useAuthStore.getState().token;
     if (token) config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
@@ -46,6 +47,22 @@ export async function health() {
 
 export type ScrapeMode = "static" | "playwright" | "scroll" | "click_through" | "crawl" | "pagination";
 export type NotificationMode = "off" | "changes" | "finished";
+
+export interface Profile { username: string; admin: boolean }
+export interface Account { id: string; username: string; enabled: boolean; created_at: string }
+export interface WorkerReport {
+  status: "online" | "unavailable" | "inline";
+  workers: { name: string; active: number | null; capacity: number | null; uptime: number | null; received: number }[];
+  limits: { soft_seconds: number; hard_seconds: number; memory_kib: number; tasks_per_child: number };
+}
+
+export const getProfile = async () => (await api.get<Profile>("/me")).data;
+export const getWorkers = async () => (await api.get<WorkerReport>("/health/workers", { timeout: 10000 })).data;
+export const getAccounts = async () => (await api.get<Account[]>("/accounts")).data;
+export const createAccount = async (username: string, password: string) =>
+  (await api.post<Account>("/accounts", { username, password })).data;
+export const setAccess = async (id: string, enabled: boolean) =>
+  (await api.patch<Account>("/accounts/" + id, { enabled })).data;
 
 export interface ScrapeOptions {
   mode?: ScrapeMode;
@@ -249,19 +266,20 @@ export async function deleteSchedule(id: number) {
 export type ExportFormat = "csv" | "json" | "md";
 
 export async function downloadExport(format: ExportFormat = "csv", full = false) {
-  const response = await api.get("/export", {
-    params: { format, full },
-    responseType: "blob",
-  });
-  const url = window.URL.createObjectURL(response.data);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `scraped_pages_${Date.now()}.${format}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
-  return a.download;
+  const { data } = await api.post<{ ticket: string }>("/export/ticket", { format, full });
+  // A form POST gives the response directly to the browser download manager.
+  // The short-lived credential never enters a URL, browser history or a blob.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = api.getUri({ url: "/export/download" });
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = "ticket";
+  input.value = data.ticket;
+  form.appendChild(input);
+  document.body.appendChild(form);
+  try { form.submit(); } finally { form.remove(); }
+  return format === "md" ? "Markdown" : format.toUpperCase();
 }
 
 export async function downloadCsv(full = false) {

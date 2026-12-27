@@ -20,7 +20,7 @@ def preview(url, browser=False):
     if browser:
         final, html = fetch_browser_html(url)
     else:
-        final, html = fetch_static_html(url, bounded=True)
+        final, html = fetch_static_html(url)
     if len(html) > 2 * 1024 * 1024:
         raise ValueError("Page exceeds the preview size limit")
     soup = BeautifulSoup(html, "lxml")

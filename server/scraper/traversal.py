@@ -65,7 +65,7 @@ def traverse(url, mode, max_pages, max_depth, next_selector, selectors, report):
             label += f" · depth {depth}"
         report("running", label, progress)
         try:
-            final, html = fetch_static_html(current, allow_redirect=allowed, bounded=True)
+            final, html = fetch_static_html(current, allow_redirect=allowed)
             final = canonical(final)
         except (RequestException, ValueError, TimeoutError, LookupError) as exc:
             if number == 1:

@@ -3,6 +3,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { downloadExport, exportToS3, ExportFormat, getErrorMessage, getStats } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
+import { useAccount } from "@/components/Workspace";
 import { useResource } from "@/lib/useResource";
 import { Empty, Header, Icon, Notice, SignedOut } from "@/components/Console";
 
@@ -14,6 +15,7 @@ const formats: [ExportFormat, string, string][] = [
 
 export default function ExportsPage() {
   const { token } = useAuthStore();
+  const { profile } = useAccount();
   const { value, error, refresh } = useResource(getStats, !!token, 15000);
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [full, setFull] = useState(false);
@@ -28,7 +30,7 @@ export default function ExportsPage() {
     try {
       if (type === "download") {
         const file = await downloadExport(format, format === "csv" && full);
-        setMessage("Download started for " + file);
+        setMessage(file + " download requested. Check your browser’s downloads.");
       } else {
         const bucket = String(form?.get("bucket") || "").trim();
         const prefix = String(form?.get("prefix") || "").trim() || "scraper-exports";
@@ -76,9 +78,9 @@ export default function ExportsPage() {
         }}>
           <div><h2>Amazon S3</h2>
             <p>Upload a CSV of all saved pages with 500-character previews. Uses the server’s AWS credentials.</p></div>
-          <label>Bucket <small>Optional</small>
+          {profile?.admin ? <label>Bucket <small>Optional</small>
             <input name="bucket" placeholder="Use configured bucket" />
-          </label>
+          </label> : <small>Files go to your account’s folder in the configured bucket.</small>}
           <label>Key prefix<input name="prefix" defaultValue="scraper-exports" /></label>
           <button className="btn" disabled={blocked}>
             <Icon name="go" />{busy === "s3" ? "Uploading…" : "Upload CSV to S3"}

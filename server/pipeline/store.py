@@ -6,8 +6,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from dotenv import load_dotenv
 
 load_dotenv()
-from models.db import SessionLocal, ScrapedPage, PageVersion, utcnow
-from models.jobs import transition
+from models.db import PRIMARY, SessionLocal, ScrapedPage, ScrapeJob, PageVersion, utcnow
+from models.jobs import ACTIVE, JobStopped, transition
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 r = redis.from_url(
@@ -21,16 +21,21 @@ DEDUP_TTL = 60 * 60 * 24 * 7
 MIN_CONTENT_CHARS = 40  # below this, treat as empty/garbage
 
 
-def is_duplicate(content_hash: str) -> bool:
+def seen_key(content_hash, owner_id):
+    namespace = "" if owner_id == PRIMARY else owner_id + ":"
+    return DEDUP_KEY_PREFIX + namespace + content_hash
+
+
+def is_duplicate(content_hash: str, owner_id=PRIMARY) -> bool:
     try:
-        return r.exists(f"{DEDUP_KEY_PREFIX}{content_hash}") == 1
+        return r.exists(seen_key(content_hash, owner_id)) == 1
     except redis.RedisError:
         return True  # Fall back to checking the database on cache failure.
 
 
-def mark_seen(content_hash: str):
+def mark_seen(content_hash: str, owner_id=PRIMARY):
     try:
-        r.setex(f"{DEDUP_KEY_PREFIX}{content_hash}", DEDUP_TTL, "1")
+        r.setex(seen_key(content_hash, owner_id), DEDUP_TTL, "1")
     except redis.RedisError:
         pass  # A cache outage must not invalidate a committed page.
 
@@ -65,9 +70,16 @@ def save_page(data: dict, *, job_id=None, progress=90):
     # Redis remembers historical versions. Only suppress a new URL when a
     # current page still owns the matching content. Revisits always refresh.
     with SessionLocal() as db:
-        if is_duplicate(data["content_hash"]):
-            current = db.query(ScrapedPage.id).filter_by(url=data["url"]).first()
-            if not current and db.query(ScrapedPage.id).filter_by(
+        owner_id = PRIMARY
+        if job_id is not None:
+            job = db.get(ScrapeJob, job_id)
+            if not job or job.status not in ACTIVE:
+                raise JobStopped
+            owner_id = job.owner_id
+        if is_duplicate(data["content_hash"], owner_id):
+            pages = db.query(ScrapedPage.id).filter_by(owner_id=owner_id)
+            current = pages.filter_by(url=data["url"]).first()
+            if not current and pages.filter_by(
                 content_hash=data["content_hash"], status="done"
             ).first():
                 return None
@@ -81,8 +93,8 @@ def save_page(data: dict, *, job_id=None, progress=90):
         # Insert or lock the current row before comparing versions. The no-op
         # conflict update returns the previous contents even for racing writers.
         insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-        statement = insert(ScrapedPage).values(url=data["url"], **values)
-        statement = statement.on_conflict_do_update(index_elements=["url"], set_={"url": data["url"]})
+        statement = insert(ScrapedPage).values(owner_id=owner_id, url=data["url"], **values)
+        statement = statement.on_conflict_do_update(index_elements=["owner_id", "url"], set_={"url": data["url"]})
         page = db.scalars(statement.returning(ScrapedPage)).one()
         changed = page.content_hash != values["content_hash"] or page.title != values["title"]
         if not page.version_count:
@@ -100,5 +112,5 @@ def save_page(data: dict, *, job_id=None, progress=90):
         db.commit()
         db.refresh(page)
 
-    mark_seen(data["content_hash"])
+    mark_seen(data["content_hash"], owner_id)
     return page

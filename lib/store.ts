@@ -22,4 +22,9 @@ export const useAuthStore = create<AuthStore>((set) => ({
 // Restore the browser session separately so both first renders agree.
 if (typeof window !== "undefined") {
   useAuthStore.setState({ token: localStorage.getItem("scraper_token") });
+  window.addEventListener("storage", event => {
+    if (event.key === "scraper_token" || event.key === null) {
+      useAuthStore.setState({ token: localStorage.getItem("scraper_token") });
+    }
+  });
 }

@@ -23,6 +23,8 @@ def check(browser, width):
     jobs = []
     submitted = []
     schedules = []
+    accounts = []
+    admin = True
     expired_requests = []
     expired = False
 
@@ -37,6 +39,20 @@ def check(browser, width):
             return route.fulfill(status=401, json={"detail": "Unauthorized"}, headers=headers)
         if path == "health":
             data = {"status": "ok"}
+        elif path == "me":
+            data = {"username": "operator" if admin else "member", "admin": admin}
+        elif path == "health/workers":
+            data = dict(status="online", limits=dict(soft_seconds=300, hard_seconds=330, memory_kib=524288,
+                        tasks_per_child=100), workers=[dict(name="worker-01", active=1, capacity=2, uptime=1200, received=34)])
+        elif path == "accounts":
+            if route.request.method == "POST":
+                data = dict(id="abc", username=route.request.post_data_json["username"], enabled=True, created_at=NOW)
+                accounts.append(data)
+            else:
+                data = accounts
+        elif path == "accounts/abc":
+            accounts[0]["enabled"] = route.request.post_data_json["enabled"]
+            data = accounts[0]
         elif path == "health/services":
             data = dict(database="online", redis="online", worker="online", beat="online")
         elif path == "stats":
@@ -78,7 +94,12 @@ def check(browser, width):
                 data = {"id": 1, "status": "scheduled"}
             else:
                 data = schedules
-        elif path == "export":
+        elif path == "export/ticket":
+            assert route.request.post_data_json["format"] == "json"
+            data = {"ticket": "test-ticket"}
+        elif path == "export/download":
+            assert route.request.method == "POST" and route.request.post_data == "ticket=test-ticket"
+            headers["content-disposition"] = "attachment; filename=pages.json"
             data = [PAGE]
         elif path == "export/s3":
             options = route.request.post_data_json
@@ -154,6 +175,21 @@ def check(browser, width):
             upload.click()
             page.get_by_text("Uploaded to s3://test-bucket/guides/pages.csv").wait_for()
             assert not page.get_by_text("No S3 bucket configured").count()
+    page.goto(BASE + "/admin")
+    page.get_by_text("worker-01", exact=True).wait_for()
+    page.get_by_label("Username").fill("member")
+    page.get_by_label("Password", exact=True).fill("example-password")
+    page.get_by_role("button", name="Create account").click()
+    page.get_by_role("button", name="Disable").click()
+    page.get_by_role("button", name="Enable").wait_for()
+    assert not accounts[0]["enabled"]
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    admin = False
+    page.goto(BASE + "/admin")
+    page.get_by_text("Administrator access required.").wait_for()
+    assert not page.get_by_text("worker-01").count()
+    page.goto(BASE + "/exports", wait_until="networkidle")
+    assert not page.get_by_label("Bucket").count()
     expired = True
     page.clock.install()
     page.goto(BASE + "/jobs")

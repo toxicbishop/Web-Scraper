@@ -5,6 +5,7 @@ x-server: &server
     DATABASE_URL: postgresql://scraper:scraper@postgres:5432/scraperdb
     REDIS_URL: redis://redis:6379/0
     CELERY_ALWAYS_EAGER: "false"
+    RATE_LIMIT_DELAY: ${RATE_LIMIT_DELAY:-1.5}
   depends_on:
     postgres:
       condition: service_healthy
@@ -60,10 +61,10 @@ services:
 
   worker:
     <<: *server
-    command: celery -A workers.tasks worker --loglevel=info --concurrency=2
-    environment:
-      <<: *services
-      RATE_LIMIT_DELAY: ${RATE_LIMIT_DELAY:-1.5}
+    command: celery -A workers.tasks worker --loglevel=info
+    init: true
+    mem_limit: ${WORKER_CONTAINER_MEMORY:-2g}
+    cpus: ${WORKER_CONTAINER_CPUS:-2.0}
     depends_on:
       api:
         condition: service_healthy

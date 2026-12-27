@@ -4,6 +4,7 @@ import { usePathname } from "next/navigation";
 import { useRef } from "react";
 import { useAuthStore } from "@/lib/store";
 import { Icon, type IconName } from "./Console";
+import { useAccount } from "./Workspace";
 
 const routes: [string, string, IconName][] = [
   ["/dashboard", "Dashboard", "dashboard"], ["/scrape", "New scrape", "plus"],
@@ -17,6 +18,7 @@ function Brand() {
 
 function Navigation({ close }: { close?: () => void }) {
   const path = usePathname();
+  const { profile } = useAccount();
   const { token, clearToken } = useAuthStore();
   return <div className="nav-body">
     <div className="bar" onClick={close}>
@@ -30,10 +32,13 @@ function Navigation({ close }: { close?: () => void }) {
           <Icon name={name} />{label}
         </Link>
       ))}
+      {profile?.admin && <Link href="/admin" aria-current={path === "/admin" ? "page" : undefined}>
+        <Icon name="pulse" />Administration
+      </Link>}
     </nav>
     <div className="account">
       {token ? <>
-        <span className="inline"><span className="dot online" />Signed in</span>
+        <span className="inline"><span className="dot online" /><span className="truncate">{profile?.username ?? "Signed in"}</span></span>
         <button className="icon-btn" aria-label="Sign out" title="Sign out"
           onClick={() => { clearToken(); close?.(); }}><Icon name="out" /></button>
       </> : <Link className="inline" onClick={close} href="/auth"><Icon name="auth" />Sign in</Link>}

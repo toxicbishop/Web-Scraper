@@ -144,3 +144,45 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(notifications[0]["changes"], [
                 {"page_id": original["results"][1]["id"], "url": url + "?p=2", "version": 2},
             ])
+
+    def test_separate_clients_share_one_domain_limit(self):
+        import redis
+        from scraper.throttle import wait_for_domain
+        host = f"{uuid4().hex}.example.org"
+        clients = [redis.from_url(os.environ["SCRAPER_TEST_REDIS"]) for _ in range(4)]
+        for client in clients:
+            self.addCleanup(client.close)
+
+        def acquire(i):
+            wait_for_domain(f"https://{host}/page{i}", 0.10, client=clients[i])
+            return time.monotonic()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            times = sorted(pool.map(acquire, range(4)))
+        self.assertGreaterEqual(times[-1] - times[0], 0.26)
+        self.assertGreater(clients[0].pttl("scraper:rate:" + host), 0)
+
+    def test_upgrade_previous_postgres_schema(self):
+        from sqlalchemy import create_engine, make_url
+        from models.migrations import upgrade
+        schema = "migration_" + uuid4().hex
+        test_url = make_url(os.environ["SCRAPER_TEST_DATABASE"]).set(drivername="postgresql+psycopg2")
+        engine = create_engine(test_url, connect_args={"options": "-csearch_path=" + schema})
+        self.addCleanup(engine.dispose)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
+            conn.exec_driver_sql("CREATE TABLE scraped_pages (id SERIAL PRIMARY KEY, "
+                                 "url VARCHAR NOT NULL UNIQUE, title VARCHAR, content TEXT, "
+                                 "content_hash VARCHAR, status VARCHAR, scraped_at TIMESTAMP, last_seen_at TIMESTAMP)")
+            conn.exec_driver_sql("INSERT INTO scraped_pages(url,title) VALUES ('https://example.org','Original')")
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(upgrade, [engine, engine]))
+            with engine.begin() as conn:
+                self.assertEqual(tuple(conn.exec_driver_sql("SELECT title,owner_id FROM scraped_pages").one()),
+                                 ("Original", "primary"))
+                conn.exec_driver_sql("INSERT INTO scraped_pages(url,owner_id) VALUES ('https://example.org','member')")
+                self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM scraped_pages").scalar(), 2)
+        finally:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")

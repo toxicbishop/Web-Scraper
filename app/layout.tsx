@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { IBM_Plex_Mono, Inter } from "next/font/google";
 import Sidebar from "@/components/Sidebar";
+import Workspace from "@/components/Workspace";
 import "./globals.css";
 
 const mono = IBM_Plex_Mono({
@@ -27,10 +28,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         className={`${mono.variable} ${sans.variable} font-sans antialiased`}
         style={{ background: "var(--bg)", color: "var(--text-primary)" }}
       >
-        <div className="shell">
-          <Sidebar />
-          <main id="content">{children}</main>
-        </div>
+        <Workspace>
+          <div className="shell">
+            <Sidebar />
+            <main id="content">{children}</main>
+          </div>
+        </Workspace>
       </body>
     </html>
   );

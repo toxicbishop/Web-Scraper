@@ -25,8 +25,12 @@ export function useResource<T>(
         if (watch && !watch(value)) return;
       } catch (err) {
         if (!active) return;
-        setState(prev => ({ ...prev, error: getErrorMessage(err, "Unable to load data. Please try again.") }));
-        if (axios.isAxiosError(err) && err.response?.status === 401) return;
+        const error = getErrorMessage(err, "Unable to load data. Please try again.");
+        if (axios.isAxiosError(err) && err.response?.status === 401) {
+          setState({ error });
+          return;
+        }
+        setState(prev => ({ ...prev, error }));
       }
       if (interval) timer = setTimeout(update, interval);
     }
