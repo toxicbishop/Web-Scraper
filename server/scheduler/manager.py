@@ -3,7 +3,7 @@ import re
 from celery.schedules import crontab, ParseException
 from redbeat import RedBeatSchedulerEntry
 from redbeat.schedulers import get_redis, ensure_conf
-from workers.tasks import app
+from workers.celery_app import app
 
 
 def _entry_name(schedule_id: int) -> str:

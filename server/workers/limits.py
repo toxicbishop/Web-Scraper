@@ -4,7 +4,6 @@ import logging
 import os
 
 from celery import Task
-from celery.exceptions import WorkerLostError
 from celery.worker.request import Request
 
 from models import db as database
