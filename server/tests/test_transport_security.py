@@ -1,6 +1,9 @@
 import socket
+import ssl
+import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -9,7 +12,7 @@ from unittest.mock import patch, Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper.browser_proxy import public_proxy
 from scraper.security import public_addresses, validate_public_http_url
-from scraper.transport import PublicAdapter, public_get
+from scraper.transport import public_get
 
 
 class TransportSecurityTests(unittest.TestCase):
@@ -26,24 +29,100 @@ class TransportSecurityTests(unittest.TestCase):
                 validate_public_http_url(url, resolve_dns=False)
 
     def test_adapter_pins_address_and_preserves_tls_identity(self):
-        adapter = PublicAdapter()
-        request = Mock(url="https://example.org:8443/page")
         answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 8443))]
         with patch("scraper.transport.public_addresses", return_value=answers) as resolve, \
-                patch.object(adapter.poolmanager, "connection_from_host") as pool:
-            adapter.get_connection_with_tls_context(request, True)
-        resolve.assert_called_once_with("example.org", 8443)
-        pool.assert_called_once_with("93.184.216.34", 8443, "https",
-                                     pool_kwargs={"assert_hostname": "example.org", "server_hostname": "example.org"})
-
-    def test_requests_disable_environment_proxies_and_redirects(self):
-        with patch("scraper.transport.requests.Session") as factory:
-            session = factory.return_value
-            response = public_get("https://example.org", stream=True)
-            self.assertFalse(session.trust_env)
-            self.assertFalse(session.request.call_args.kwargs["allow_redirects"])
+                patch("scraper.transport.urllib3.HTTPSConnectionPool") as pool, \
+                patch("scraper.transport.requests.adapters.HTTPAdapter.build_response", return_value=Mock()):
+            response = public_get("https://example.org:8443/page")
             response.close()
-            session.close.assert_called_once()
+        resolve.assert_called_once_with("example.org", 8443)
+        pool.assert_called_once_with("93.184.216.34", 8443, server_hostname="example.org",
+            assert_hostname="example.org", cert_reqs="CERT_REQUIRED", ca_certs=__import__("requests").certs.where())
+        args = pool.return_value.urlopen.call_args
+        self.assertEqual(args.args, ("GET", "/page"))
+        self.assertFalse(args.kwargs["redirect"])
+        self.assertFalse(args.kwargs["retries"])
+
+    def test_http_connects_to_pinned_address_without_following_redirects(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1/private")
+                self.end_headers()
+                self.wfile.write(self.headers["Host"].encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", server.server_address)
+        try:
+            with patch("scraper.transport.public_addresses", return_value=[address]) as resolve:
+                response = public_get(f"http://example.org:{server.server_port}/page")
+                try:
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.content, f"example.org:{server.server_port}".encode())
+                finally:
+                    response.close()
+                resolve.assert_called_once_with("example.org", server.server_port)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_https_verifies_original_hostname_on_pinned_socket(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        import requests
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "example.org")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
+                .not_valid_after(now + timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName("example.org")]), critical=False)
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .sign(key, hashes.SHA256()))
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"secure")
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            cert_path, key_path = Path(directory) / "cert.pem", Path(directory) / "key.pem"
+            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert_path, key_path)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", server.server_address)
+            try:
+                with patch("scraper.transport.public_addresses", return_value=[address]), \
+                        patch("scraper.transport.requests.certs.where", return_value=str(cert_path)):
+                    response = public_get(f"https://example.org:{server.server_port}/")
+                    try:
+                        self.assertEqual(response.content, b"secure")
+                    finally:
+                        response.close()
+                    with self.assertRaises(requests.exceptions.ConnectionError):
+                        public_get(f"https://wrong.example.org:{server.server_port}/")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
     def test_browser_proxy_rejects_private_and_forwards_pinned_http(self):
         class Handler(BaseHTTPRequestHandler):
