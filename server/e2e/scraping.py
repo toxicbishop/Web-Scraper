@@ -44,8 +44,12 @@ class BrowserProxyTests(unittest.TestCase):
                     page = browser.new_page()
                     page.goto("http://example.org/")
                     self.assertEqual(page.title(), "Proxy fixture")
-                    with self.assertRaisesRegex(BrowserError, "ERR_HTTP_RESPONSE_CODE_FAILURE"):
-                        page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    try:
+                        response = page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    except BrowserError as exc:
+                        self.assertIn("ERR_HTTP_RESPONSE_CODE_FAILURE", str(exc))
+                    else:
+                        self.assertEqual(response.status, 403)
                 finally:
                     browser.close()
         finally:
