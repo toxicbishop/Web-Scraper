@@ -1,4 +1,4 @@
-FROM node:24-alpine AS dependencies
+FROM node:26-alpine AS dependencies
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ ENV API_INTERNAL_URL=${API_INTERNAL_URL}
 ENV NEXT_STANDALONE=true
 RUN pnpm run build
 
-FROM node:24-alpine AS runtime
+FROM node:26-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
